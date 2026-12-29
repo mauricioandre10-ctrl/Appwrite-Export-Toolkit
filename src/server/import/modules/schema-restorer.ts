@@ -1,72 +1,98 @@
-import pino from "pino";
+import { z } from "zod";
 import { RelationshipType, RelationMutate, OrderBy, IndexType } from "node-appwrite";
 import type { AppwriteServices } from "../../appwrite/client";
+import { logger } from "../../utils/logger";
+import { isDuplicateError, isNotFoundError } from "../errors";
 import type { IdRemapper } from "../id-remapper";
 import type { ImportModuleResult } from "./auth-importer";
 
-type ExportedAttribute = {
-  $id: string;
-  key: string;
-  type: string;
-  required?: boolean;
-  default?: unknown;
-  array?: boolean;
-  size?: number;
-  elements?: string[];
-  min?: number;
-  max?: number;
-  encrypt?: boolean;
-  relatedCollectionId?: string;
-  twoWay?: boolean;
-  twoWayKey?: string;
-  onDelete?: string;
-  side?: string;
-};
+/** Esquema Zod de un atributo exportado (el backup es entrada no confiable). */
+const attributeSchema = z.looseObject({
+  $id: z.string().optional(),
+  key: z.string().min(1),
+  type: z.string().min(1),
+  required: z.boolean().optional(),
+  // En Zod 4, z.unknown() marca la clave como requerida; .optional() la hace ausente-safe.
+  default: z.unknown().optional(),
+  array: z.boolean().optional(),
+  size: z.number().optional(),
+  elements: z.array(z.string()).optional(),
+  min: z.number().optional(),
+  max: z.number().optional(),
+  encrypt: z.boolean().optional(),
+  relatedCollectionId: z.string().optional(),
+  twoWay: z.boolean().optional(),
+  twoWayKey: z.string().optional(),
+  onDelete: z.string().optional(),
+  side: z.string().optional(),
+});
 
-type ExportedIndex = {
-  $id: string;
-  key: string;
-  type: string;
-  attributes: string[];
-  orders?: string[];
-  lengths?: (number | null)[];
-};
+/** Esquema Zod de un índice exportado. */
+const indexSchema = z.looseObject({
+  $id: z.string().optional(),
+  key: z.string().min(1),
+  type: z.string().min(1),
+  attributes: z.array(z.string()),
+  orders: z.array(z.string()).optional(),
+  lengths: z.array(z.number().nullable()).optional(),
+});
 
-type ExportedCollectionSchema = {
-  collection: { $id: string; name: string; permissions?: string[]; [key: string]: unknown };
-  attributes: ExportedAttribute[];
-  indexes: ExportedIndex[];
-};
+/** Esquema Zod de `databases/schema.json`. */
+const schemaDataSchema = z.looseObject({
+  exportedAt: z.string().optional(),
+  databases: z.array(
+    z.looseObject({
+      database: z.looseObject({
+        $id: z.string().min(1),
+        name: z.string().optional(),
+      }),
+      collections: z.array(
+        z.looseObject({
+          collection: z.looseObject({
+            $id: z.string().min(1),
+            name: z.string().optional(),
+          }),
+          attributes: z.array(attributeSchema),
+          indexes: z.array(indexSchema),
+        }),
+      ),
+    }),
+  ),
+});
 
-type SchemaData = {
-  exportedAt: string;
-  databases: Array<{
-    database: { $id: string; name: string; [key: string]: unknown };
-    collections: ExportedCollectionSchema[];
-  }>;
-};
+type ExportedAttribute = z.infer<typeof attributeSchema>;
+type ExportedIndex = z.infer<typeof indexSchema>;
+type SchemaData = z.infer<typeof schemaDataSchema>;
 
 const RELATIONSHIP_TYPES = ["oneToOne", "oneToMany", "manyToOne", "manyToMany"];
-const ATTRIBUTE_POLL_MAX_ATTEMPTS = 30;
-const ATTRIBUTE_POLL_INTERVAL_MS = 2000;
+
+// Appwrite procesa la creación de atributos de forma asíncrona: la API responde
+// de inmediato con status "processing", pero el atributo no está listo hasta
+// que su status sea "available". El sondeo se hace EN PARALELO por atributo
+// dentro de cada colección y con un presupuesto TOTAL acotado (60s por
+// colección), para que un schema grande no multiplique las horas de importación.
+const ATTRIBUTE_POLL_INTERVAL_MS = 1500;
+const ATTRIBUTE_POLL_TIMEOUT_MS = 60_000;
 
 /**
- * Restaura la estructura completa de esquemas (colecciones, atributos e índices)
- * desde un archivo schema.json generado por una exportación previa.
+ * Restaura la estructura completa de esquemas (atributos e índices) desde el
+ * archivo `databases/schema.json` generado por una exportación previa.
+ *
+ * Se invoca UNA SOLA VEZ por importación (fuera del bucle de directorios de
+ * base de datos, A9). Las bases de datos del schema sin mapping confirmado en
+ * el `IdRemapper` se saltean con un warning: sus colecciones pueden no existir
+ * en el destino.
  *
  * @param services - Instancia de AppwriteServices con los clientes necesarios para operar sobre la base de datos.
  * @param backupRoot - Ruta al directorio raíz del backup que contiene el archivo databases/schema.json.
  * @param remapper - Instancia de IdRemapper para traducir los IDs originales a los nuevos destinos.
- * @param log - Logger opcional de pino para registrar el progreso de la restauración.
  * @returns Resultado del módulo de importación con el conteo de elementos creados, omitidos y errores encontrados.
  */
 export async function restoreSchema(
   services: AppwriteServices,
   backupRoot: string,
   remapper: IdRemapper,
-  log?: pino.Logger,
 ): Promise<ImportModuleResult> {
-  const logger = log ?? pino({ level: "silent" });
   const result: ImportModuleResult = { module: "databases", status: "complete", created: 0, skipped: 0, errors: [] };
 
   try {
@@ -76,21 +102,46 @@ export async function restoreSchema(
     const schemaPath = path.join(backupRoot, "databases", "schema.json");
     let schemaData: SchemaData;
     try {
-      schemaData = JSON.parse(await readFile(schemaPath, "utf8")) as SchemaData;
-    } catch {
-      logger.warn("No schema.json found, skipping schema restore");
+      const json: unknown = JSON.parse(await readFile(schemaPath, "utf8")) as unknown;
+      const parsed = schemaDataSchema.safeParse(json);
+      if (!parsed.success) {
+        logger.warn(
+          { schemaPath, issueCount: parsed.error.issues.length },
+          "schema.json failed validation; skipping schema restore",
+        );
+        return result;
+      }
+      schemaData = parsed.data;
+    } catch (error) {
+      if (isNotFoundError(error)) {
+        logger.warn("No schema.json found, skipping schema restore");
+      } else {
+        logger.warn(
+          { schemaPath, error: error instanceof Error ? error.message : String(error) },
+          "schema.json could not be read or parsed; skipping schema restore",
+        );
+      }
       return result;
     }
 
     logger.info({ dbCount: schemaData.databases.length }, "Starting schema restore");
 
     for (const db of schemaData.databases) {
-      const dbId = String(db.database.$id);
-      const destDbId = remapper.getDestination("database", dbId) ?? dbId;
+      const dbId = db.database.$id;
+      const destDbId = remapper.getDestination("database", dbId);
+
+      // A9: solo se restauran bases de datos cuyo mapping quedó confirmado
+      // durante la fase de creación de bases/colecciones.
+      if (destDbId === undefined) {
+        logger.warn({ dbId }, "Database has no confirmed mapping; skipping schema restore for it");
+        result.skipped += 1;
+        continue;
+      }
+
       logger.info({ dbId, destDbId, collCount: db.collections.length }, "Restoring schema for database");
 
       for (const coll of db.collections) {
-        const collId = String(coll.collection.$id);
+        const collId = coll.collection.$id;
         const destCollId = remapper.getDestination("collection", collId) ?? collId;
 
         const nonRelationshipAttrs = coll.attributes.filter((a) => !RELATIONSHIP_TYPES.includes(a.type));
@@ -103,10 +154,10 @@ export async function restoreSchema(
             await createAttributeFromExport(services, destDbId, destCollId, attr);
             result.created += 1;
           } catch (error) {
-            const msg = error instanceof Error ? error.message : "Unknown error";
-            if (msg.includes("already exists") || msg.includes("already set")) {
+            if (isDuplicateError(error)) {
               result.skipped += 1;
             } else {
+              const msg = error instanceof Error ? error.message : "Unknown error";
               result.errors.push(`Attribute ${collId}/${attr.key}: ${msg}`);
               result.status = "partial";
               logger.error({ collId, key: attr.key, error: msg }, "Failed to create attribute");
@@ -119,10 +170,10 @@ export async function restoreSchema(
             await createAttributeFromExport(services, destDbId, destCollId, attr, remapper);
             result.created += 1;
           } catch (error) {
-            const msg = error instanceof Error ? error.message : "Unknown error";
-            if (msg.includes("already exists") || msg.includes("already set")) {
+            if (isDuplicateError(error)) {
               result.skipped += 1;
             } else {
+              const msg = error instanceof Error ? error.message : "Unknown error";
               result.errors.push(`Relationship ${collId}/${attr.key}: ${msg}`);
               result.status = "partial";
               logger.error({ collId, key: attr.key, error: msg }, "Failed to create relationship");
@@ -131,7 +182,7 @@ export async function restoreSchema(
         }
 
         if (nonRelationshipAttrs.length > 0) {
-          await waitForAttributesAvailable(services, destDbId, destCollId, nonRelationshipAttrs.map((a) => a.key), logger);
+          await waitForAttributesAvailable(services, destDbId, destCollId, nonRelationshipAttrs.map((a) => a.key));
         }
 
         for (const idx of coll.indexes) {
@@ -141,10 +192,10 @@ export async function restoreSchema(
             await createIndexFromExport(services, destDbId, destCollId, idx);
             result.created += 1;
           } catch (error) {
-            const msg = error instanceof Error ? error.message : "Unknown error";
-            if (msg.includes("already exists") || msg.includes("already set")) {
+            if (isDuplicateError(error)) {
               result.skipped += 1;
             } else {
+              const msg = error instanceof Error ? error.message : "Unknown error";
               result.errors.push(`Index ${collId}/${idx.key}: ${msg}`);
               result.status = "partial";
             }
@@ -313,8 +364,8 @@ async function createAttributeFromExport(
 
       const relType = attr.type === "oneToOne" ? RelationshipType.OneToOne
         : attr.type === "manyToOne" ? RelationshipType.ManyToOne
-        : attr.type === "manyToMany" ? RelationshipType.ManyToMany
-          : RelationshipType.OneToMany;
+          : attr.type === "manyToMany" ? RelationshipType.ManyToMany
+            : RelationshipType.OneToMany;
 
       const deleteAction = attr.onDelete === "restrict" ? RelationMutate.Restrict
         : attr.onDelete === "cascade" ? RelationMutate.Cascade
@@ -338,58 +389,67 @@ async function createAttributeFromExport(
   }
 }
 
-// Appwrite procesa la creación de atributos de forma asíncrona:
-// la API responde inmediatamente con status "processing", pero el
-// atributo no está realmente listo hasta que su status sea "available".
-// Indices y otros atributos dependientes no se pueden crear hasta que
-// los atributos base estén disponibles, así que hacemos polling con
-// un intervalo de 2s y máximo de 30 intentos (~60s) antes de rendirnos.
 /**
  * Espera a que todos los atributos indicados estén en estado "available" en Appwrite.
  *
  * Appwrite procesa la creación de atributos de forma asíncrona: la API responde
  * inmediatamente con status "processing", pero el atributo no está realmente
- * listo hasta que su status cambie a "available". Esta función realiza polling
- * sobre cada clave de atributo con un intervalo configurable y un máximo de
- * intentos antes de considerar timeout.
+ * listo hasta que su status cambie a "available". Esta función sondea TODOS los
+ * atributos en paralelo (una llamada por atributo por ronda) con un presupuesto
+ * de tiempo total acotado, en vez de sondeo secuencial por atributo (A9).
  *
- * Si un atributo no alcanza el estado "available" después del máximo de intentos,
- * se registra un warning en el logger pero no se lanza excepción (el proceso
- * continúa normalmente, y los atributos pendientes podrían fallar al crear índices
- * dependientes).
+ * Si un atributo no alcanza el estado "available" dentro del presupuesto, se
+ * registra un warning en el logger pero no se lanza excepción (el proceso
+ * continúa normalmente, y los atributos pendientes podrían fallar al crear
+ * índices dependientes).
  *
  * @param services - Cliente de Appwrite con acceso al servicio `databases`.
  * @param databaseId - ID de la base de datos que contiene la colección.
  * @param collectionId - ID de la colección cuyos atributos se verifican.
  * @param attributeKeys - Arreglo de nombres de atributos a esperar.
- * @param log - Logger opcional de pino para registrar advertencias de timeout.
  * @returns Promise que se resuelve cuando todos los atributos están disponibles
- *   o se alcanza el máximo de intentos.
+ *   o se agota el presupuesto de sondeo.
  */
 async function waitForAttributesAvailable(
   services: AppwriteServices,
   databaseId: string,
   collectionId: string,
   attributeKeys: string[],
-  log?: pino.Logger,
 ): Promise<void> {
-  for (const key of attributeKeys) {
-    let found = false;
-    for (let attempt = 0; attempt < ATTRIBUTE_POLL_MAX_ATTEMPTS; attempt++) {
-      try {
-        const attr = await services.databases.getAttribute({ databaseId, collectionId, key });
-        if ((attr as unknown as Record<string, unknown>).status === "available") {
-          found = true;
-          break;
+  if (attributeKeys.length === 0) return;
+
+  const deadline = Date.now() + ATTRIBUTE_POLL_TIMEOUT_MS;
+  const pending = new Set(attributeKeys);
+
+  while (pending.size > 0 && Date.now() < deadline) {
+    const checks = await Promise.all(
+      [...pending].map(async (key) => {
+        try {
+          const attr = await services.databases.getAttribute({ databaseId, collectionId, key });
+          return (attr as unknown as Record<string, unknown>).status === "available" ? key : undefined;
+        } catch {
+          // Atributo aún no existe en el backend; se reintenta en la siguiente ronda.
+          return undefined;
         }
-      } catch {
-        // Atributo aún no existe en el backend, seguimos intentando
+      }),
+    );
+
+    for (const key of checks) {
+      if (key !== undefined) {
+        pending.delete(key);
       }
-      await new Promise((resolve) => setTimeout(resolve, ATTRIBUTE_POLL_INTERVAL_MS));
     }
-    if (!found) {
-      log?.warn({ databaseId, collectionId, key }, "Attribute not available after polling");
+
+    if (pending.size === 0) break;
+
+    const waitMs = Math.min(ATTRIBUTE_POLL_INTERVAL_MS, Math.max(0, deadline - Date.now()));
+    if (waitMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, waitMs));
     }
+  }
+
+  for (const key of pending) {
+    logger.warn({ databaseId, collectionId, key }, "Attribute not available after bounded polling");
   }
 }
 

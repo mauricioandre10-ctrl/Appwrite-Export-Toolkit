@@ -1,180 +1,285 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
-import { importDatabases } from "./database-importer";
-import type { IdRemapper } from "../id-remapper";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { AppwriteException } from "node-appwrite";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
 import type { AppwriteServices } from "../../appwrite/client";
+import { IdRemapper } from "../id-remapper";
+import { importDatabases } from "./database-importer";
 
-vi.mock("node:fs/promises", () => ({
-  readFile: vi.fn(),
-  readdir: vi.fn(),
-  stat: vi.fn(),
-}));
+vi.hoisted(() => {
+  process.env["LOG_LEVEL"] = "silent";
+});
 
-describe("database-importer", () => {
-  let remapper: IdRemapper;
+function createMockServices() {
+  return {
+    databases: {
+      get: vi.fn().mockRejectedValue(new Error("not found")),
+      create: vi.fn().mockResolvedValue({ $id: "db_dest" }),
+      getCollection: vi.fn().mockRejectedValue(new Error("not found")),
+      createCollection: vi.fn().mockResolvedValue({ $id: "coll_dest" }),
+      getDocument: vi.fn().mockRejectedValue(new Error("not found")),
+      createDocument: vi.fn().mockResolvedValue({ $id: "doc_dest" }),
+      createStringAttribute: vi.fn().mockResolvedValue({}),
+      createBooleanAttribute: vi.fn().mockResolvedValue({}),
+      createEnumAttribute: vi.fn().mockResolvedValue({}),
+      createIntegerAttribute: vi.fn().mockResolvedValue({}),
+      createIndex: vi.fn().mockResolvedValue({}),
+      getAttribute: vi.fn().mockResolvedValue({ status: "available" }),
+    },
+  } as unknown as AppwriteServices;
+}
+
+async function writeBackupFile(root: string, relative: string, content: string): Promise<void> {
+  const full = path.join(root, relative);
+  await mkdir(path.dirname(full), { recursive: true });
+  await writeFile(full, content, "utf8");
+}
+
+describe("importDatabases", () => {
+  let backupRoot: string;
   let services: AppwriteServices;
-  let readdirMock: ReturnType<typeof vi.fn>;
-  let readFileMock: ReturnType<typeof vi.fn>;
-  let statMock: ReturnType<typeof vi.fn>;
+  let remapper: IdRemapper;
 
   beforeEach(async () => {
     vi.clearAllMocks();
-    const fs = await import("node:fs/promises");
-    readdirMock = vi.mocked(fs.readdir);
-    readFileMock = vi.mocked(fs.readFile);
-    statMock = vi.mocked(fs.stat);
+    backupRoot = await mkdtemp(path.join(tmpdir(), "db-import-"));
+    services = createMockServices();
+    remapper = new IdRemapper();
+  });
 
-    remapper = {
-      addMapping: vi.fn(),
-      getDestination: vi.fn((_, id) => id),
-      save: vi.fn(),
-      load: vi.fn(),
-      getMapping: vi.fn(),
-    } as unknown as IdRemapper;
-
-    services = {
-      databases: {
-        get: vi.fn().mockRejectedValue(new Error("not found")),
-        create: vi.fn().mockResolvedValue({ $id: "db1" }),
-        getCollection: vi.fn().mockRejectedValue(new Error("not found")),
-        createCollection: vi.fn().mockResolvedValue({ $id: "coll1" }),
-        getDocument: vi.fn().mockRejectedValue(new Error("not found")),
-        createDocument: vi.fn().mockResolvedValue({ $id: "doc1" }),
-        listAttributes: vi.fn().mockResolvedValue({ total: 0, rows: [] }),
-        listIndexes: vi.fn().mockResolvedValue({ total: 0, rows: [] }),
-        createStringAttribute: vi.fn().mockResolvedValue({}),
-        createBooleanAttribute: vi.fn().mockResolvedValue({}),
-        createIndex: vi.fn().mockResolvedValue({}),
-        getAttribute: vi.fn().mockResolvedValue({ status: "available" }),
-      },
-    } as unknown as AppwriteServices;
+  afterEach(async () => {
+    await rm(backupRoot, { recursive: true, force: true });
   });
 
   it("should read collection_<id>.ndjson (new format)", async () => {
-    readdirMock.mockImplementation(async (p: unknown) => {
-      const path = String(p);
-      if (path.endsWith("databases")) return ["db_test123"];
-      if (path.endsWith("db_test123")) return ["collection_profiles.ndjson", "meta.json"];
-      return [];
-    });
-
-    statMock.mockImplementation(async () => ({ isFile: () => true, isDirectory: () => false }));
-
-    readFileMock.mockImplementation(async (p: unknown) => {
-      const path = String(p);
-      if (path.endsWith("schema.json")) {
-        return JSON.stringify({
-          databases: [{
+    await writeBackupFile(
+      backupRoot,
+      "databases/schema.json",
+      JSON.stringify({
+        databases: [
+          {
             database: { $id: "test123", name: "TestDB" },
-            collections: [{
-              collection: { $id: "profiles", name: "profiles", $permissions: ["read(\"users\")"] },
-              attributes: [{ key: "name", type: "string", size: 256, required: false }],
-              indexes: [],
-            }],
-          }],
-        });
-      }
-      if (path.endsWith("collection_profiles.ndjson")) {
-        return '{"$id":"doc1","name":"John"}\n{"$id":"doc2","name":"Jane"}\n';
-      }
-      return "{}";
-    });
+            collections: [
+              {
+                collection: { $id: "profiles", name: "profiles", $permissions: ['read("users")'] },
+                attributes: [{ key: "name", type: "string", size: 256, required: false }],
+                indexes: [],
+              },
+            ],
+          },
+        ],
+      }),
+    );
+    await writeBackupFile(
+      backupRoot,
+      "databases/db_test123/collection_profiles.ndjson",
+      '{"$id":"doc1","name":"John"}\n{"$id":"doc2","name":"Jane"}\n',
+    );
 
-    const result = await importDatabases(services, "/tmp/backup", remapper);
+    const result = await importDatabases(services, backupRoot, remapper);
 
-    expect(services.databases.create).toHaveBeenCalledWith({ databaseId: "test123", name: "TestDB" });
-    expect(services.databases.createCollection).toHaveBeenCalledWith({
+    const mocks = services as unknown as {
+      databases: { create: ReturnType<typeof vi.fn>; createCollection: ReturnType<typeof vi.fn>; createDocument: ReturnType<typeof vi.fn> };
+    };
+    expect(mocks.databases.create).toHaveBeenCalledWith({ databaseId: "test123", name: "TestDB" });
+    expect(mocks.databases.createCollection).toHaveBeenCalledWith({
       databaseId: "test123",
       collectionId: "profiles",
       name: "profiles",
-      permissions: ["read(\"users\")"],
+      permissions: ['read("users")'],
     });
-    expect(services.databases.createDocument).toHaveBeenCalledTimes(2);
+    expect(mocks.databases.createDocument).toHaveBeenCalledTimes(2);
     expect(result.created).toBeGreaterThanOrEqual(3);
     expect(result.errors).toHaveLength(0);
   });
 
   it("should read coll_<id>/documents.ndjson (old format)", async () => {
-    readdirMock.mockImplementation(async (p: unknown) => {
-      const path = String(p);
-      if (path.endsWith("databases")) return ["db_test123"];
-      if (path.endsWith("db_test123")) return ["coll_profiles"];
-      if (path.endsWith("coll_profiles")) return ["documents.ndjson"];
-      return [];
-    });
-
-    statMock.mockImplementation(async () => { throw new Error("not found"); });
-
-    readFileMock.mockImplementation(async (p: unknown) => {
-      const path = String(p);
-      if (path.endsWith("schema.json")) {
-        return JSON.stringify({
-          databases: [{
+    await writeBackupFile(
+      backupRoot,
+      "databases/schema.json",
+      JSON.stringify({
+        databases: [
+          {
             database: { $id: "test123", name: "TestDB" },
-            collections: [{
-              collection: { $id: "profiles", name: "profiles", $permissions: [] },
-              attributes: [],
-              indexes: [],
-            }],
-          }],
-        });
-      }
-      if (path.endsWith("documents.ndjson")) {
-        return '{"$id":"doc1","name":"John"}\n';
-      }
-      return "{}";
-    });
+            collections: [{ collection: { $id: "profiles", name: "profiles", $permissions: [] }, attributes: [], indexes: [] }],
+          },
+        ],
+      }),
+    );
+    await writeBackupFile(backupRoot, "databases/db_test123/coll_profiles/documents.ndjson", '{"$id":"doc1","name":"John"}\n');
 
-    const result = await importDatabases(services, "/tmp/backup", remapper);
+    const result = await importDatabases(services, backupRoot, remapper);
 
-    expect(services.databases.createDocument).toHaveBeenCalledTimes(1);
+    const mocks = services as unknown as { databases: { createDocument: ReturnType<typeof vi.fn> } };
+    expect(mocks.databases.createDocument).toHaveBeenCalledTimes(1);
     expect(result.created).toBeGreaterThanOrEqual(2);
     expect(result.errors).toHaveLength(0);
   });
 
   it("should use schema.json for DB name when no database.json exists", async () => {
-    readdirMock.mockImplementation(async (p: unknown) => {
-      const path = String(p);
-      if (path.endsWith("databases")) return ["db_test123"];
-      return [];
-    });
+    await writeBackupFile(
+      backupRoot,
+      "databases/schema.json",
+      JSON.stringify({ databases: [{ database: { $id: "test123", name: "MyDatabase" }, collections: [] }] }),
+    );
+    await mkdir(path.join(backupRoot, "databases", "db_test123"), { recursive: true });
 
-    statMock.mockImplementation(async () => { throw new Error("not found"); });
+    await importDatabases(services, backupRoot, remapper);
 
-    readFileMock.mockImplementation(async (p: unknown) => {
-      const path = String(p);
-      if (path.endsWith("schema.json")) {
-        return JSON.stringify({
-          databases: [{
-            database: { $id: "test123", name: "MyDatabase" },
-            collections: [],
-          }],
-        });
-      }
-      return "{}";
-    });
-
-    await importDatabases(services, "/tmp/backup", remapper);
-
-    expect(services.databases.create).toHaveBeenCalledWith({ databaseId: "test123", name: "MyDatabase" });
+    const mocks = services as unknown as { databases: { create: ReturnType<typeof vi.fn> } };
+    expect(mocks.databases.create).toHaveBeenCalledWith({ databaseId: "test123", name: "MyDatabase" });
   });
 
   it("should use DB ID as name fallback when no schema", async () => {
-    readdirMock.mockImplementation(async (p: unknown) => {
-      const path = String(p);
-      if (path.endsWith("databases")) return ["db_test123"];
-      return [];
-    });
+    await mkdir(path.join(backupRoot, "databases", "db_test123"), { recursive: true });
 
-    statMock.mockImplementation(async () => { throw new Error("not found"); });
+    await importDatabases(services, backupRoot, remapper);
 
-    readFileMock.mockImplementation(async (p: unknown) => {
-      const path = String(p);
-      if (path.endsWith("schema.json")) throw new Error("no schema");
-      return "{}";
-    });
+    const mocks = services as unknown as { databases: { create: ReturnType<typeof vi.fn> } };
+    expect(mocks.databases.create).toHaveBeenCalledWith({ databaseId: "test123", name: "test123" });
+  });
 
-    await importDatabases(services, "/tmp/backup", remapper);
+  it("restores the schema exactly once for all database directories (A9)", async () => {
+    const schema = {
+      databases: [
+        {
+          database: { $id: "db_a", name: "A" },
+          collections: [{ collection: { $id: "coll_a", name: "coll_a" }, attributes: [{ key: "title", type: "string" }], indexes: [] }],
+        },
+        {
+          database: { $id: "db_b", name: "B" },
+          collections: [{ collection: { $id: "coll_b", name: "coll_b" }, attributes: [{ key: "title", type: "string" }], indexes: [] }],
+        },
+      ],
+    };
+    await writeBackupFile(backupRoot, "databases/schema.json", JSON.stringify(schema));
+    await writeBackupFile(backupRoot, "databases/db_db_a/collection_coll_a.ndjson", '{"$id":"doc_a","title":"A"}\n');
+    await writeBackupFile(backupRoot, "databases/db_db_b/collection_coll_b.ndjson", '{"$id":"doc_b","title":"B"}\n');
 
-    expect(services.databases.create).toHaveBeenCalledWith({ databaseId: "test123", name: "test123" });
+    const result = await importDatabases(services, backupRoot, remapper);
+
+    const mocks = services as unknown as {
+      databases: { createStringAttribute: ReturnType<typeof vi.fn>; createDocument: ReturnType<typeof vi.fn> };
+    };
+    // Con dos bases de datos y un atributo por colección: si restoreSchema se
+    // ejecutara una vez por dir de DB habría 4 llamadas, no 2.
+    expect(mocks.databases.createStringAttribute).toHaveBeenCalledTimes(2);
+    expect(mocks.databases.createDocument).toHaveBeenCalledTimes(2);
+    expect(result.errors).toHaveLength(0);
+  });
+
+  it("passes documentSecurity to createCollection (M5)", async () => {
+    await writeBackupFile(
+      backupRoot,
+      "databases/schema.json",
+      JSON.stringify({
+        databases: [
+          {
+            database: { $id: "test123", name: "TestDB" },
+            collections: [
+              {
+                collection: { $id: "secure", name: "secure", $permissions: [], documentSecurity: true },
+                attributes: [],
+                indexes: [],
+              },
+            ],
+          },
+        ],
+      }),
+    );
+    await writeBackupFile(backupRoot, "databases/db_test123/collection_secure.ndjson", "");
+
+    await importDatabases(services, backupRoot, remapper);
+
+    const mocks = services as unknown as { databases: { createCollection: ReturnType<typeof vi.fn> } };
+    expect(mocks.databases.createCollection).toHaveBeenCalledWith(
+      expect.objectContaining({ collectionId: "secure", documentSecurity: true }),
+    );
+  });
+
+  it("restores document $permissions remapped through the IdRemapper (M5)", async () => {
+    remapper.addMapping("user", "u_src", "u_dest");
+    await writeBackupFile(
+      backupRoot,
+      "databases/schema.json",
+      JSON.stringify({
+        databases: [
+          {
+            database: { $id: "test123", name: "TestDB" },
+            collections: [{ collection: { $id: "coll1", name: "coll1" }, attributes: [], indexes: [] }],
+          },
+        ],
+      }),
+    );
+    await writeBackupFile(
+      backupRoot,
+      "databases/db_test123/collection_coll1.ndjson",
+      '{"$id":"doc1","name":"John","$permissions":["read(\\"user:u_src\\")","role:all"]}\n',
+    );
+
+    const result = await importDatabases(services, backupRoot, remapper);
+
+    const mocks = services as unknown as { databases: { createDocument: ReturnType<typeof vi.fn> } };
+    expect(mocks.databases.createDocument).toHaveBeenCalledWith(
+      expect.objectContaining({
+        documentId: "doc1",
+        data: { name: "John" },
+        permissions: ['read("user:u_dest")', "role:all"],
+      }),
+    );
+    expect(result.errors).toHaveLength(0);
+  });
+
+  it("treats document creation 409 as duplicate, not error (M4)", async () => {
+    const mocks = services as unknown as { databases: { createDocument: ReturnType<typeof vi.fn> } };
+    mocks.databases.createDocument.mockRejectedValue(new AppwriteException("Conflict", 409));
+
+    await writeBackupFile(
+      backupRoot,
+      "databases/schema.json",
+      JSON.stringify({
+        databases: [
+          {
+            database: { $id: "test123", name: "TestDB" },
+            collections: [{ collection: { $id: "coll1", name: "coll1" }, attributes: [], indexes: [] }],
+          },
+        ],
+      }),
+    );
+    await writeBackupFile(backupRoot, "databases/db_test123/collection_coll1.ndjson", '{"$id":"doc1","name":"John"}\n');
+
+    const result = await importDatabases(services, backupRoot, remapper);
+
+    expect(result.status).toBe("complete");
+    expect(result.errors).toHaveLength(0);
+    expect(result.skipped).toBe(1);
+  });
+
+  it("reports invalid document lines as errors instead of skipping silently", async () => {
+    await writeBackupFile(
+      backupRoot,
+      "databases/schema.json",
+      JSON.stringify({
+        databases: [
+          {
+            database: { $id: "test123", name: "TestDB" },
+            collections: [{ collection: { $id: "coll1", name: "coll1" }, attributes: [], indexes: [] }],
+          },
+        ],
+      }),
+    );
+    await writeBackupFile(
+      backupRoot,
+      "databases/db_test123/collection_coll1.ndjson",
+      '{"$id":"doc1","name":"John"}\n{invalid\n',
+    );
+
+    const result = await importDatabases(services, backupRoot, remapper);
+
+    expect(result.status).toBe("partial");
+    expect(result.errors.some((error) => error.includes("1 línea(s) NDJSON inválida(s)"))).toBe(true);
+    expect(result.created).toBeGreaterThanOrEqual(2); // db + collection + doc válido
   });
 });

@@ -1,8 +1,13 @@
 import { readFile } from "node:fs/promises";
+import { AppwriteException } from "node-appwrite";
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
 
 import { IdRemapper } from "../id-remapper";
 import { restoreSchema } from "./schema-restorer";
+
+vi.hoisted(() => {
+  process.env["LOG_LEVEL"] = "silent";
+});
 
 vi.mock("node:fs/promises", () => ({
   readFile: vi.fn(),
@@ -34,6 +39,8 @@ describe("restoreSchema", () => {
 
   beforeEach(() => {
     remapper = new IdRemapper();
+    // A9: restoreSchema solo restaura bases de datos con mapping confirmado.
+    remapper.addMapping("database", "db1", "db1");
     vi.clearAllMocks();
   });
 
@@ -284,9 +291,9 @@ describe("restoreSchema", () => {
     expect(result.errors[0]).toContain("Permission denied");
   });
 
-  it("skips duplicate attribute errors", async () => {
+  it("skips duplicate attribute errors (AppwriteException code 409, M4)", async () => {
     const services = createMockServices();
-    (services.databases.createBooleanAttribute as ReturnType<typeof vi.fn>).mockRejectedValue(new Error("already exists"));
+    (services.databases.createBooleanAttribute as ReturnType<typeof vi.fn>).mockRejectedValue(new AppwriteException("Conflict", 409));
     const schemaData = {
       exportedAt: "2026-06-01T00:00:00Z",
       databases: [
@@ -308,5 +315,34 @@ describe("restoreSchema", () => {
     const result = await restoreSchema(services, mockBackupRoot, remapper);
     expect(result.status).toBe("complete");
     expect(result.skipped).toBe(1);
+  });
+
+  it("skips databases without a confirmed mapping (A9)", async () => {
+    const services = createMockServices();
+    // db1 SIN mapping confirmado en el remapper.
+    const emptyRemapper = new IdRemapper();
+    const schemaData = {
+      exportedAt: "2026-06-01T00:00:00Z",
+      databases: [
+        {
+          database: { $id: "db1", name: "Test DB" },
+          collections: [
+            {
+              collection: { $id: "coll1", name: "Test Collection" },
+              attributes: [{ $id: "attr1", key: "active", type: "boolean" }],
+              indexes: [],
+            },
+          ],
+        },
+      ],
+    };
+
+    mockedReadFile.mockResolvedValue(JSON.stringify(schemaData));
+
+    const result = await restoreSchema(services, mockBackupRoot, emptyRemapper);
+    expect(result.status).toBe("complete");
+    expect(result.created).toBe(0);
+    expect(result.skipped).toBe(1);
+    expect(services.databases.createBooleanAttribute).not.toHaveBeenCalled();
   });
 });

@@ -1,8 +1,8 @@
-import { access, readFile } from "node:fs/promises";
+import { access, readdir, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 
 import { sha256File } from "../backup/checksum-service";
-import type { BackupManifest } from "../types/backup";
+import type { BackupCounts, BackupManifest, BackupModule } from "../types/backup";
 
 /** Nivel de severidad de un problema de validación encontrado en el backup. */
 export type ValidationSeverity = "error" | "warning";
@@ -52,11 +52,27 @@ type BackupContext = {
   databaseDocumentCount: number;
 };
 
+/** IDs de Appwrite admitidos como segmento de ruta (misma regex que el export/import). */
+const SAFE_RESOURCE_ID = /^[A-Za-z0-9._-]+$/;
+
+/** Directorios de módulo esperables en la raíz de un backup. */
+const MODULE_DIRECTORIES = ["auth", "databases", "storage"] as const;
+
 /**
  * Valida la integridad completa de un backup exportado por Appwrite.
  *
- * Revisa el manifest, la existencia de archivos, checksums, auth, storage,
- * databases, el orden de restauración y los estados de los módulos.
+ * El backup en disco es entrada NO confiable (quien controla el volumen controla
+ * el backup), por lo que las expectativas se derivan del DISCO y el manifest se
+ * usa solo como dato auxiliar (C4b):
+ *
+ * - Checksums bidireccionales: todo archivo del disco (salvo `manifest.json`)
+ *   debe estar en `manifest.checksums` y viceversa; `checksums: {}` es error.
+ * - Las rutas de checksum y los `blobPath` deben resolverse estrictamente dentro
+ *   del root (con separador); los symlinks del backup son error.
+ * - Las líneas NDJSON inválidas generan un error por archivo (no se salta en silencio).
+ * - La validación de auth/storage/databases se ejecuta según lo presente en disco,
+ *   no según `manifest.modules` (input del atacante).
+ * - `counts` ausentes generan un warning fuerte (no apagan las comparaciones).
  *
  * @param backupRootInput - Ruta (absoluta o relativa) al directorio raíz del backup.
  * @returns Objeto con el resultado de la validación, incluyendo errores, warnings y conteos.
@@ -77,15 +93,19 @@ export async function validateBackup(backupRootInput: string): Promise<BackupVal
 
   const manifest = await readManifest(root, issues);
 
+  // Expectativas derivadas del disco: se recorren todos los archivos reales.
+  const diskFiles = await collectDiskFiles(context);
+
   if (manifest !== null) {
     await validateManifestFiles(context, manifest);
-    await validateChecksums(context, manifest);
-    await validateAuth(context, manifest);
-    await validateStorage(context, manifest);
-    await validateDatabases(context, manifest);
+    await validateChecksums(context, manifest, diskFiles);
     validateModuleStatus(context, manifest);
     validateRestoreOrder(context, manifest);
   }
+
+  await validateAuth(context, manifest?.counts);
+  await validateStorage(context, manifest?.counts);
+  await validateDatabases(context, manifest?.counts);
 
   const errors = issues.filter((issue) => issue.severity === "error").length;
   const warnings = issues.filter((issue) => issue.severity === "warning").length;
@@ -178,11 +198,68 @@ async function readManifest(root: string, issues: ValidationIssue[]): Promise<Ba
   }
 }
 
+/**
+ * Recorre recursivamente el backup y devuelve las rutas relativas (separador `/`)
+ * de todos los archivos, excluyendo `manifest.json` (que el export excluye de
+ * los checksums). Los symlinks se reportan como error: un backup legítimo nunca
+ * los contiene y pueden redirigir lecturas fuera del root.
+ */
+async function collectDiskFiles(context: BackupContext): Promise<Set<string>> {
+  const files = new Set<string>();
+  await walkDirectory(context, context.root, "", files);
+  return files;
+}
+
+async function walkDirectory(
+  context: BackupContext,
+  dir: string,
+  relative: string,
+  files: Set<string>,
+): Promise<void> {
+  let entries;
+  try {
+    entries = await readdir(dir, { withFileTypes: true });
+  } catch (error) {
+    addIssue(
+      context,
+      "error",
+      "backup.directory_unreadable",
+      `Unable to read backup directory ${relative === "" ? "." : relative}: ${error instanceof Error ? error.message : String(error)}.`,
+      relative === "" ? undefined : relative,
+    );
+    return;
+  }
+
+  for (const entry of entries) {
+    const entryRelative = relative === "" ? entry.name : `${relative}/${entry.name}`;
+
+    if (relative === "" && entry.name === "manifest.json") {
+      continue;
+    }
+
+    if (entry.isSymbolicLink()) {
+      addIssue(context, "error", "backup.symlink", `Backup contains a symbolic link: ${entryRelative}.`, entryRelative);
+      continue;
+    }
+
+    if (entry.isDirectory()) {
+      await walkDirectory(context, path.join(/* turbopackIgnore: true */ context.root, entryRelative), entryRelative, files);
+    } else if (entry.isFile()) {
+      files.add(entryRelative);
+    }
+  }
+}
+
 async function validateManifestFiles(context: BackupContext, manifest: BackupManifest): Promise<void> {
   const expectedPaths = ["project.json"];
 
   for (const moduleName of manifest.modules) {
     if (moduleName === "project") {
+      continue;
+    }
+
+    if (!MODULE_DIRECTORIES.includes(moduleName)) {
+      addIssue(context, "warning", "manifest.module_unknown", `Manifest lists an unknown module: ${moduleName}.`, "manifest.json");
       continue;
     }
 
@@ -198,11 +275,53 @@ async function validateManifestFiles(context: BackupContext, manifest: BackupMan
       }
     }),
   );
+
+  // Un módulo presente en disco pero ausente de manifest.modules es una señal
+  // de manipulación (manifest.modules es input del atacante). La validación de
+  // ese módulo se ejecuta de todos modos porque se deriva del disco.
+  for (const moduleName of MODULE_DIRECTORIES) {
+    if (manifest.modules.includes(moduleName)) {
+      continue;
+    }
+    if (await directoryExists(path.join(/* turbopackIgnore: true */ context.root, moduleName))) {
+      addIssue(
+        context,
+        "warning",
+        "manifest.module_not_declared",
+        `Directory ${moduleName}/ exists on disk but is not declared in manifest.modules.`,
+        "manifest.json",
+      );
+    }
+  }
 }
 
-async function validateChecksums(context: BackupContext, manifest: BackupManifest): Promise<void> {
-  for (const [relativePath, expectedChecksum] of Object.entries(manifest.checksums)) {
-    const absolutePath = path.join(/* turbopackIgnore: true */ context.root, relativePath);
+/**
+ * Verifica los checksums en ambas direcciones (C4b):
+ * - manifest → disco: cada entrada de `manifest.checksums` debe existir en disco
+ *   y coincidir, y su ruta debe resolverse dentro del root.
+ * - disco → manifest: todo archivo del backup (salvo `manifest.json`) debe estar
+ *   cubierto por `manifest.checksums`.
+ * - `checksums: {}` es error (apagaba toda la verificación de integridad).
+ */
+async function validateChecksums(
+  context: BackupContext,
+  manifest: BackupManifest,
+  diskFiles: ReadonlySet<string>,
+): Promise<void> {
+  const checksums = manifest.checksums;
+
+  if (Object.keys(checksums).length === 0) {
+    addIssue(context, "error", "checksums.empty", "manifest.checksums is empty; backup integrity cannot be verified.", "manifest.json");
+  }
+
+  const rootPrefix = `${context.root}${path.sep}`;
+
+  for (const [relativePath, expectedChecksum] of Object.entries(checksums)) {
+    const absolutePath = path.resolve(/* turbopackIgnore: true */ context.root, relativePath);
+    if (!absolutePath.startsWith(rootPrefix)) {
+      addIssue(context, "error", "checksum.path_escape", `Checksum entry escapes the backup root: ${relativePath}.`, relativePath);
+      continue;
+    }
 
     try {
       const actualChecksum = await sha256File(absolutePath);
@@ -225,16 +344,28 @@ async function validateChecksums(context: BackupContext, manifest: BackupManifes
       );
     }
   }
+
+  for (const relativePath of diskFiles) {
+    if (!Object.hasOwn(checksums, relativePath)) {
+      addIssue(
+        context,
+        "error",
+        "checksum.missing_entry",
+        `File on disk is not covered by manifest.checksums: ${relativePath}.`,
+        relativePath,
+      );
+    }
+  }
 }
 
-async function validateAuth(context: BackupContext, manifest: BackupManifest): Promise<void> {
-  if (!manifest.modules.includes("auth")) {
+async function validateAuth(context: BackupContext, counts: BackupCounts | undefined): Promise<void> {
+  if (!(await directoryExists(path.join(/* turbopackIgnore: true */ context.root, "auth")))) {
     return;
   }
 
-  const users = await readNdjsonSafe(context, "auth/users.ndjson");
-  const teams = await readNdjsonSafe(context, "auth/teams.ndjson");
-  const memberships = await readNdjsonSafe(context, "auth/memberships.ndjson");
+  const users = await readNdjsonStrict(context, "auth/users.ndjson");
+  const teams = await readNdjsonStrict(context, "auth/teams.ndjson");
+  const memberships = await readNdjsonStrict(context, "auth/memberships.ndjson");
 
   for (const user of users) {
     if (isObject(user) && typeof user.$id === "string") {
@@ -242,13 +373,13 @@ async function validateAuth(context: BackupContext, manifest: BackupManifest): P
     }
   }
 
-  compareCount(context, "users", manifest.counts.users, users.length, "auth/users.ndjson");
-  compareCount(context, "teams", manifest.counts.teams, teams.length, "auth/teams.ndjson");
-  compareCount(context, "memberships", manifest.counts.memberships, memberships.length, "auth/memberships.ndjson");
+  compareCount(context, "users", counts?.users, users.length, "auth/users.ndjson");
+  compareCount(context, "teams", counts?.teams, teams.length, "auth/teams.ndjson");
+  compareCount(context, "memberships", counts?.memberships, memberships.length, "auth/memberships.ndjson");
 }
 
-async function validateStorage(context: BackupContext, manifest: BackupManifest): Promise<void> {
-  if (!manifest.modules.includes("storage")) {
+async function validateStorage(context: BackupContext, counts: BackupCounts | undefined): Promise<void> {
+  if (!(await directoryExists(path.join(/* turbopackIgnore: true */ context.root, "storage")))) {
     return;
   }
 
@@ -263,8 +394,13 @@ async function validateStorage(context: BackupContext, manifest: BackupManifest)
     }
 
     const bucketId = bucketRow.bucket.$id;
+    if (!SAFE_RESOURCE_ID.test(bucketId)) {
+      addIssue(context, "error", "storage.bucket_id_invalid", `Storage bucket $id is not a safe path segment: ${bucketId}.`, "storage/buckets.json");
+      continue;
+    }
+
     const filesPath = `storage/bucket_${bucketId}/files.ndjson`;
-    const files = await readNdjsonSafe(context, filesPath);
+    const files = await readNdjsonStrict(context, filesPath);
     fileCount += files.length;
 
     validatePermissions(context, bucketRow.bucket.$permissions, `storage bucket ${bucketId}`, "storage/buckets.json");
@@ -275,13 +411,26 @@ async function validateStorage(context: BackupContext, manifest: BackupManifest)
         continue;
       }
 
+      if (!SAFE_RESOURCE_ID.test(file.$id)) {
+        addIssue(context, "error", "storage.file_id_invalid", `Storage file $id is not a safe path segment: ${file.$id}.`, filesPath);
+        continue;
+      }
+
       context.storageFileIds.add(file.$id);
       validatePermissions(context, file.$permissions, `storage file ${bucketId}/${file.$id}`, filesPath);
 
       const blobPath = typeof file.blobPath === "string" ? file.blobPath : `storage/bucket_${bucketId}/blobs/${file.$id}`;
+      const blobAbsolutePath = path.resolve(/* turbopackIgnore: true */ context.root, blobPath);
+
+      // Containment del blobPath: debe resolverse estrictamente dentro del root.
+      if (!blobAbsolutePath.startsWith(`${context.root}${path.sep}`)) {
+        addIssue(context, "error", "storage.blob_escape", `blobPath escapes the backup root: ${blobPath}.`, blobPath);
+        continue;
+      }
+
       let blobExists = true;
       try {
-        await access(path.join(/* turbopackIgnore: true */ context.root, blobPath));
+        await access(blobAbsolutePath);
       } catch {
         blobExists = false;
         addIssue(context, "error", "storage.blob_missing", `Missing storage blob ${bucketId}/${file.$id}.`, blobPath);
@@ -289,7 +438,7 @@ async function validateStorage(context: BackupContext, manifest: BackupManifest)
 
       if (blobExists && typeof file.blobSha256 === "string") {
         try {
-          const actualSha256 = await sha256File(path.join(/* turbopackIgnore: true */ context.root, blobPath));
+          const actualSha256 = await sha256File(blobAbsolutePath);
           if (actualSha256 !== file.blobSha256) {
             addIssue(context, "error", "storage.blob_checksum", `Blob checksum mismatch for ${bucketId}/${file.$id}.`, blobPath);
           }
@@ -300,12 +449,12 @@ async function validateStorage(context: BackupContext, manifest: BackupManifest)
     }
   }
 
-  compareCount(context, "buckets", manifest.counts.buckets, bucketRows.length, "storage/buckets.json");
-  compareCount(context, "files", manifest.counts.files, fileCount, "storage/buckets.json");
+  compareCount(context, "buckets", counts?.buckets, bucketRows.length, "storage/buckets.json");
+  compareCount(context, "files", counts?.files, fileCount, "storage/buckets.json");
 }
 
-async function validateDatabases(context: BackupContext, manifest: BackupManifest): Promise<void> {
-  if (!manifest.modules.includes("databases")) {
+async function validateDatabases(context: BackupContext, counts: BackupCounts | undefined): Promise<void> {
+  if (!(await directoryExists(path.join(/* turbopackIgnore: true */ context.root, "databases")))) {
     return;
   }
 
@@ -320,6 +469,11 @@ async function validateDatabases(context: BackupContext, manifest: BackupManifes
     }
 
     const databaseId = databaseRow.database.$id;
+    if (!SAFE_RESOURCE_ID.test(databaseId)) {
+      addIssue(context, "error", "database.id_invalid", `Database $id is not a safe path segment: ${databaseId}.`, "databases/schema.json");
+      continue;
+    }
+
     context.databaseIds.add(databaseId);
     const collectionIds = new Set<string>();
     context.collectionIdsByDatabase.set(databaseId, collectionIds);
@@ -333,11 +487,16 @@ async function validateDatabases(context: BackupContext, manifest: BackupManifes
       }
 
       const collectionId = collectionRow.collection.$id;
+      if (!SAFE_RESOURCE_ID.test(collectionId)) {
+        addIssue(context, "error", "database.id_invalid", `Collection $id is not a safe path segment: ${collectionId}.`, "databases/schema.json");
+        continue;
+      }
+
       collectionIds.add(collectionId);
       validatePermissions(context, collectionRow.collection.$permissions, `collection ${databaseId}/${collectionId}`, "databases/schema.json");
 
       const documentsPath = `databases/db_${databaseId}/collection_${collectionId}.ndjson`;
-      const documents = await readNdjsonSafe(context, documentsPath);
+      const documents = await readNdjsonStrict(context, documentsPath);
       context.databaseDocumentCount += documents.length;
 
       for (const document of documents) {
@@ -346,9 +505,9 @@ async function validateDatabases(context: BackupContext, manifest: BackupManifes
     }
   }
 
-  compareCount(context, "databases", manifest.counts.databases, databases.length, "databases/schema.json");
-  compareCount(context, "collections", manifest.counts.collections, collectionCount, "databases/schema.json");
-  compareCount(context, "documents", manifest.counts.documents, context.databaseDocumentCount, "databases/schema.json");
+  compareCount(context, "databases", counts?.databases, databases.length, "databases/schema.json");
+  compareCount(context, "collections", counts?.collections, collectionCount, "databases/schema.json");
+  compareCount(context, "documents", counts?.documents, context.databaseDocumentCount, "databases/schema.json");
 }
 
 function validateDocument(context: BackupContext, document: unknown, sourcePath: string): void {
@@ -379,11 +538,11 @@ function validatePermissions(context: BackupContext, permissions: unknown, label
 }
 
 function validateRestoreOrder(context: BackupContext, manifest: BackupManifest): void {
-  const requiredOrder = ["auth", "databases", "storage"];
+  const requiredOrder: BackupModule[] = ["auth", "databases", "storage"];
   const actual = manifest.restoreOrder;
 
   for (const moduleName of requiredOrder) {
-    if (!actual.includes(moduleName as never)) {
+    if (!actual.includes(moduleName)) {
       addIssue(context, "warning", "restore_order.missing_module", `Restore order is missing ${moduleName}.`, "manifest.json");
     }
   }
@@ -483,9 +642,42 @@ async function readJsonSafe(context: BackupContext, relativePath: string): Promi
   }
 }
 
-async function readNdjsonSafe(context: BackupContext, relativePath: string): Promise<unknown[]> {
+/**
+ * Lee un archivo NDJSON reportando un error por archivo si contiene líneas
+ * inválidas (C4b: antes se saltaban en silencio). El parseo continúa con las
+ * líneas válidas para poder contar el resto del contenido.
+ */
+async function readNdjsonStrict(context: BackupContext, relativePath: string): Promise<unknown[]> {
   try {
-    return await readNdjson(path.join(/* turbopackIgnore: true */ context.root, relativePath));
+    const content = await readFile(path.join(/* turbopackIgnore: true */ context.root, relativePath), "utf8");
+    const results: unknown[] = [];
+    let invalidLines = 0;
+    let firstInvalidLine = 0;
+
+    for (const [index, line] of content.split("\n").entries()) {
+      const trimmed = line.trim();
+      if (trimmed.length === 0) continue;
+      try {
+        results.push(JSON.parse(trimmed) as unknown);
+      } catch {
+        invalidLines += 1;
+        if (firstInvalidLine === 0) {
+          firstInvalidLine = index + 1;
+        }
+      }
+    }
+
+    if (invalidLines > 0) {
+      addIssue(
+        context,
+        "error",
+        "ndjson.invalid_lines",
+        `${relativePath} contains ${invalidLines} invalid NDJSON line(s) (first at line ${firstInvalidLine}).`,
+        relativePath,
+      );
+    }
+
+    return results;
   } catch (error) {
     addIssue(context, "error", "ndjson.read_failed", error instanceof Error ? error.message : `Failed to read ${relativePath}.`, relativePath);
     return [];
@@ -497,21 +689,19 @@ async function readJson(filePath: string): Promise<unknown> {
   return JSON.parse(content) as unknown;
 }
 
-async function readNdjson(filePath: string): Promise<unknown[]> {
-  const content = await readFile(filePath, "utf8");
-  const results: unknown[] = [];
-  for (const line of content.split("\n")) {
-    const trimmed = line.trim();
-    if (trimmed.length === 0) continue;
-    try {
-      results.push(JSON.parse(trimmed) as unknown);
-    } catch {
-      // Skip invalid lines instead of discarding all data
-    }
+async function directoryExists(target: string): Promise<boolean> {
+  try {
+    const stats = await stat(target);
+    return stats.isDirectory();
+  } catch {
+    return false;
   }
-  return results;
 }
 
+/**
+ * Compara un conteo declarado en el manifest contra lo encontrado en disco.
+ * Un conteo ausente es un warning fuerte (ya no apaga la comparación en silencio).
+ */
 function compareCount(
   context: BackupContext,
   label: string,
@@ -519,7 +709,12 @@ function compareCount(
   actual: number,
   sourcePath: string,
 ): void {
-  if (expected !== undefined && expected !== actual) {
+  if (expected === undefined) {
+    addIssue(context, "warning", "count.missing", `Manifest does not declare a count for ${label}; found ${actual} on disk.`, sourcePath);
+    return;
+  }
+
+  if (expected !== actual) {
     addIssue(context, "error", "count.mismatch", `Count mismatch for ${label}: expected ${expected}, found ${actual}.`, sourcePath);
   }
 }

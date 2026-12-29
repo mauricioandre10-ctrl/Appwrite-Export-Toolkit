@@ -1,56 +1,123 @@
-import pino from "pino";
+import path from "node:path";
+import { z } from "zod";
 import type { AppwriteServices } from "../../appwrite/client";
+import { logger } from "../../utils/logger";
+import { isDuplicateError, isNotFoundError } from "../errors";
 import type { IdRemapper } from "../id-remapper";
+import { remapPermissionStrings } from "../id-remapper";
+import { streamNdjsonLines } from "../ndjson";
 import type { ImportModuleResult } from "./auth-importer";
 import { restoreSchema } from "./schema-restorer";
 
-interface SchemaCollection {
-  collection: { $id: string; name: string; $permissions?: string[] };
-  attributes: Record<string, unknown>[];
-  indexes: Record<string, unknown>[];
-}
+/**
+ * Esquema Zod de `databases/schema.json` (el backup es entrada no confiable).
+ * Solo se declaran los campos que consume el importador de bases de datos;
+ * atributos e índices los valida y consume `schema-restorer`.
+ */
+const schemaFileSchema = z.object({
+  databases: z.array(
+    z.looseObject({
+      database: z.looseObject({
+        $id: z.string().min(1),
+        name: z.string().optional(),
+      }),
+      collections: z.array(
+        z.looseObject({
+          collection: z.looseObject({
+            $id: z.string().min(1),
+            name: z.string().optional(),
+            $permissions: z.array(z.string()).optional(),
+            documentSecurity: z.boolean().optional(),
+          }),
+        }),
+      ),
+    }),
+  ),
+});
 
-interface SchemaDatabase {
-  database: { $id: string; name: string };
-  collections: SchemaCollection[];
-}
+type SchemaDatabase = z.infer<typeof schemaFileSchema>["databases"][number];
 
-interface SchemaFile {
-  databases: SchemaDatabase[];
+/** Esquema Zod de una línea de documentos NDJSON (campos críticos que se consumen). */
+const documentLineSchema = z.looseObject({
+  $id: z.string().min(1),
+  $permissions: z.array(z.string()).optional(),
+});
+
+/**
+ * Parsea y valida una línea de documento con su esquema Zod.
+ *
+ * @param line - Línea NDJSON cruda.
+ * @returns El dato validado, o `null` si la línea no es JSON válido o no pasa el esquema.
+ */
+function parseDocumentLine(line: string): z.infer<typeof documentLineSchema> | null {
+  try {
+    const json: unknown = JSON.parse(line) as unknown;
+    const parsed = documentLineSchema.safeParse(json);
+    return parsed.success ? parsed.data : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
  * Construye un índice (Map) de bases de datos a partir del archivo schema.json.
  *
- * Lee y parsea el archivo JSON de esquema, extrae cada base de datos y la indexa
- * por su `$id` en un Map para acceso rápido. Si el archivo no existe, no es JSON
- * válido o falla la lectura por cualquier motivo, devuelve un Map vacío sin lanzar
- * excepciones.
+ * Lee y valida el JSON del esquema con Zod, extrae cada base de datos y la
+ * indexa por su `$id`. Si el archivo no existe, no es JSON válido o no pasa la
+ * validación, registra un warning y devuelve un Map vacío (los nombres de bases
+ * y colecciones caerán en sus IDs) sin lanzar excepciones.
  *
  * @param schemaPath - Ruta completa al archivo `schema.json` del backup.
- * @param readFile - Función para leer archivos (normalmente `fs/promises.readFile`).
- *   Se inyecta como dependencia para facilitar el testing.
- * @returns Promise que se resuelve con un Map donde la clave es el `$id` de la base
- *   de datos y el valor es el objeto `SchemaDatabase` completo.
+ * @returns Promise que se resuelve con un Map donde la clave es el `$id` de la
+ *   base de datos y el valor es el objeto de base de datos validado.
  */
-function buildSchemaIndex(schemaPath: string, readFile: (p: string, enc: BufferEncoding) => Promise<string>): Promise<Map<string, SchemaDatabase>> {
-  return readFile(schemaPath, "utf8")
-    .then((raw) => {
-      const schema = JSON.parse(raw) as SchemaFile;
-      const map = new Map<string, SchemaDatabase>();
-      for (const db of schema.databases) {
-        map.set(String(db.database.$id), db);
-      }
-      return map;
-    })
-    .catch(() => new Map<string, SchemaDatabase>());
+async function buildSchemaIndex(schemaPath: string): Promise<Map<string, SchemaDatabase>> {
+  const map = new Map<string, SchemaDatabase>();
+
+  let raw: string;
+  try {
+    const { readFile } = await import("node:fs/promises");
+    raw = await readFile(schemaPath, "utf8");
+  } catch (error) {
+    if (isNotFoundError(error)) {
+      logger.warn({ schemaPath }, "No schema.json found; database and collection names will fall back to IDs");
+    } else {
+      logger.warn(
+        { schemaPath, error: error instanceof Error ? error.message : String(error) },
+        "schema.json could not be read; continuing without schema",
+      );
+    }
+    return map;
+  }
+
+  let json: unknown;
+  try {
+    json = JSON.parse(raw) as unknown;
+  } catch {
+    logger.warn({ schemaPath }, "schema.json is not valid JSON; continuing without schema");
+    return map;
+  }
+
+  const parsed = schemaFileSchema.safeParse(json);
+  if (!parsed.success) {
+    logger.warn(
+      { schemaPath, issueCount: parsed.error.issues.length },
+      "schema.json failed Zod validation; continuing without schema",
+    );
+    return map;
+  }
+
+  for (const db of parsed.data.databases) {
+    map.set(db.database.$id, db);
+  }
+  return map;
 }
 
-function buildCollectionIndex(schemaDb: SchemaDatabase | undefined): Map<string, SchemaCollection> {
-  const map = new Map<string, SchemaCollection>();
+function buildCollectionIndex(schemaDb: SchemaDatabase | undefined): Map<string, SchemaDatabase["collections"][number]> {
+  const map = new Map<string, SchemaDatabase["collections"][number]>();
   if (!schemaDb) return map;
   for (const coll of schemaDb.collections) {
-    map.set(String(coll.collection.$id), coll);
+    map.set(coll.collection.$id, coll);
   }
   return map;
 }
@@ -58,28 +125,31 @@ function buildCollectionIndex(schemaDb: SchemaDatabase | undefined): Map<string,
 /**
  * Importa todas las bases de datos, colecciones y documentos desde un backup.
  *
- * Recorre el directorio `databases/` del backup, crea las bases de datos y
- * colecciones que no existan, restaura esquemas (atributos e índices) y
- * finalmente importa los documentos archivo por archivo.
+ * Ejecuta tres fases (A9):
+ * 1. Crea/mapea bases de datos y colecciones (recorriendo `databases/db_*`).
+ * 2. Restaura el schema completo (atributos e índices) UNA SOLA VEZ con
+ *    `restoreSchema`, fuera del bucle de directorios.
+ * 3. Importa los documentos colección por colección, remapeando y restaurando
+ *    sus `$permissions` (M5).
+ *
+ * La detección de duplicados se hace vía `AppwriteException.code === 409` (M4).
+ * Los documentos NDJSON se leen en streaming y sus líneas se validan con Zod;
+ * las líneas inválidas se reportan como error.
  *
  * @param services - Cliente de Appwrite con los servicios disponibles (databases, etc.).
  * @param backupRoot - Ruta raíz del directorio de backup.
  * @param remapper - Instancia de IdRemapper para traducir IDs originales a IDs destino.
- * @param log - Logger opcional de pino. Si no se provee se usa un logger silencioso.
  * @returns Un {@link ImportModuleResult} con el resumen de la importación (creados, omitidos, errores).
  */
 export async function importDatabases(
   services: AppwriteServices,
   backupRoot: string,
   remapper: IdRemapper,
-  log?: pino.Logger,
 ): Promise<ImportModuleResult> {
-  const logger = log ?? pino({ level: "silent" });
   const result: ImportModuleResult = { module: "databases", status: "complete", created: 0, skipped: 0, errors: [] };
 
   try {
-    const { readFile, readdir, stat } = await import("node:fs/promises");
-    const path = await import("node:path");
+    const { readdir, stat } = await import("node:fs/promises");
 
     const databasesDir = path.join(backupRoot, "databases");
     let entries: string[];
@@ -93,8 +163,9 @@ export async function importDatabases(
     const dbDirs = entries.filter((e) => e.startsWith("db_"));
     logger.info({ dbCount: dbDirs.length, dbDirs }, "Found database directories");
 
-    const schemaIndex = await buildSchemaIndex(path.join(databasesDir, "schema.json"), readFile);
+    const schemaIndex = await buildSchemaIndex(path.join(databasesDir, "schema.json"));
 
+    // ---- Fase 1: bases de datos y colecciones ----
     for (const dbDir of dbDirs) {
       const dbId = dbDir.replace("db_", "");
       const destDbId = remapper.getDestination("database", dbId) ?? dbId;
@@ -107,7 +178,7 @@ export async function importDatabases(
         remapper.addMapping("database", dbId, String(existing.$id));
         logger.info({ dbId, existingDbId: existing.$id }, "Database already exists, mapped");
       } catch {
-        const dbName = schemaDb?.database?.name ?? dbId;
+        const dbName = schemaDb?.database.name ?? dbId;
         try {
           const created = await services.databases.create({
             databaseId: destDbId,
@@ -117,11 +188,26 @@ export async function importDatabases(
           result.created += 1;
           logger.info({ dbId, createdDbId: created.$id }, "Created database");
         } catch (error) {
-          const msg = error instanceof Error ? error.message : "Unknown error";
-          result.errors.push(`Database ${dbId}: ${msg}`);
-          result.status = "partial";
-          logger.error({ dbId, error: msg }, "Failed to create database");
-          continue;
+          if (isDuplicateError(error)) {
+            // Carrera: la base de datos se creó entre el get y el create.
+            try {
+              const existing = await services.databases.get({ databaseId: destDbId });
+              remapper.addMapping("database", dbId, String(existing.$id));
+              result.skipped += 1;
+            } catch {
+              const msg = error instanceof Error ? error.message : "Unknown error";
+              result.errors.push(`Database ${dbId}: ${msg}`);
+              result.status = "partial";
+              logger.error({ dbId, error: msg }, "Failed to create database");
+              continue;
+            }
+          } else {
+            const msg = error instanceof Error ? error.message : "Unknown error";
+            result.errors.push(`Database ${dbId}: ${msg}`);
+            result.status = "partial";
+            logger.error({ dbId, error: msg }, "Failed to create database");
+            continue;
+          }
         }
       }
 
@@ -135,16 +221,16 @@ export async function importDatabases(
 
       const collSchemaIndex = buildCollectionIndex(schemaDb);
 
-      const collFiles = dirEntries.filter((e) => e.startsWith("collection_") && e.endsWith(".ndjson"));
-      const collDirsOld = dirEntries.filter((e) => e.startsWith("coll_"));
-
       const allCollIds = new Set<string>();
-
-      for (const f of collFiles) {
-        allCollIds.add(f.replace("collection_", "").replace(".ndjson", ""));
+      for (const f of dirEntries) {
+        if (f.startsWith("collection_") && f.endsWith(".ndjson")) {
+          allCollIds.add(f.replace("collection_", "").replace(".ndjson", ""));
+        }
       }
-      for (const d of collDirsOld) {
-        allCollIds.add(d.replace("coll_", ""));
+      for (const d of dirEntries) {
+        if (d.startsWith("coll_")) {
+          allCollIds.add(d.replace("coll_", ""));
+        }
       }
 
       logger.info({ dbId, collCount: allCollIds.size, collIds: [...allCollIds] }, "Found collections");
@@ -158,40 +244,74 @@ export async function importDatabases(
           remapper.addMapping("collection", collId, String(existing.$id));
           logger.info({ dbId, collId, existingCollId: existing.$id }, "Collection already exists, mapped");
         } catch {
-          const collName = collSchema?.collection?.name ?? collId;
-          const collPerms = (collSchema?.collection?.$permissions as string[]) ?? [];
+          const collName = collSchema?.collection.name ?? collId;
           try {
             const created = await services.databases.createCollection({
               databaseId: destDbId,
               collectionId: destCollId,
               name: collName,
-              permissions: collPerms,
+              permissions: collSchema?.collection.$permissions ?? [],
+              // M5: documentSecurity se restaura tal cual vino el schema.
+              ...(collSchema?.collection.documentSecurity !== undefined
+                ? { documentSecurity: collSchema.collection.documentSecurity }
+                : {}),
             });
             remapper.addMapping("collection", collId, String(created.$id));
             result.created += 1;
             logger.info({ dbId, collId, createdCollId: created.$id }, "Created collection");
           } catch (error) {
-            const msg = error instanceof Error ? error.message : "Unknown error";
-            result.errors.push(`Collection ${dbId}/${collId}: ${msg}`);
-            result.status = "partial";
-            logger.error({ dbId, collId, error: msg }, "Failed to create collection");
-            continue;
+            if (isDuplicateError(error)) {
+              result.skipped += 1;
+              remapper.addMapping("collection", collId, destCollId);
+            } else {
+              const msg = error instanceof Error ? error.message : "Unknown error";
+              result.errors.push(`Collection ${dbId}/${collId}: ${msg}`);
+              result.status = "partial";
+              logger.error({ dbId, collId, error: msg }, "Failed to create collection");
+              continue;
+            }
           }
         }
       }
+    }
 
-      logger.info({ dbId }, "Restoring schema (attributes/indexes) before documents");
-      const schemaResult = await restoreSchema(services, backupRoot, remapper, log);
-      result.created += schemaResult.created;
-      result.skipped += schemaResult.skipped;
-      result.errors.push(...schemaResult.errors);
-      if (schemaResult.status === "partial" && result.status !== "failed") {
-        result.status = "partial";
-      } else if (schemaResult.status === "failed") {
-        result.status = "failed";
+    // ---- Fase 2: schema completo, UNA sola vez (A9) ----
+    logger.info({ dbDirCount: dbDirs.length }, "Restoring schema (attributes/indexes) before documents");
+    const schemaResult = await restoreSchema(services, backupRoot, remapper);
+    result.created += schemaResult.created;
+    result.skipped += schemaResult.skipped;
+    result.errors.push(...schemaResult.errors);
+    if (schemaResult.status === "failed") {
+      result.status = "failed";
+    } else if (schemaResult.status === "partial" && result.status !== "failed") {
+      result.status = "partial";
+    }
+
+    // ---- Fase 3: documentos ----
+    for (const dbDir of dbDirs) {
+      const dbId = dbDir.replace("db_", "");
+      const destDbId = remapper.getDestination("database", dbId) ?? dbId;
+      const dbDirPath = path.join(databasesDir, dbDir);
+      let dirEntries: string[];
+      try {
+        dirEntries = await readdir(dbDirPath);
+      } catch {
+        continue;
       }
 
-      for (const collId of allCollIds) {
+      const collIds = new Set<string>();
+      for (const f of dirEntries) {
+        if (f.startsWith("collection_") && f.endsWith(".ndjson")) {
+          collIds.add(f.replace("collection_", "").replace(".ndjson", ""));
+        }
+      }
+      for (const d of dirEntries) {
+        if (d.startsWith("coll_")) {
+          collIds.add(d.replace("coll_", ""));
+        }
+      }
+
+      for (const collId of collIds) {
         const destCollId = remapper.getDestination("collection", collId) ?? collId;
 
         let docsPath = path.join(dbDirPath, `collection_${collId}.ndjson`);
@@ -203,63 +323,83 @@ export async function importDatabases(
           isOldFormat = true;
         }
 
+        let importedCount = 0;
+        let invalidLines = 0;
+
         try {
-          const docsContent = await readFile(docsPath, "utf8");
-          const docLines = docsContent.split("\n").filter((l) => l.trim().length > 0);
-          logger.info({ dbId, collId, docCount: docLines.length, format: isOldFormat ? "old" : "new" }, "Importing documents");
+          for await (const line of streamNdjsonLines(docsPath)) {
+            const doc = parseDocumentLine(line);
+            if (doc === null) {
+              invalidLines += 1;
+              continue;
+            }
 
-          let importedCount = 0;
-          let failedCount = 0;
+            const sourceDocId = doc.$id;
 
-          for (const line of docLines) {
             try {
-              const doc = JSON.parse(line) as Record<string, unknown>;
-              const sourceDocId = String(doc.$id ?? "");
-
-              try {
-                await services.databases.getDocument({
-                  databaseId: destDbId,
-                  collectionId: destCollId,
-                  documentId: sourceDocId,
-                });
-                result.skipped += 1;
-              } catch {
-                try {
-                  // eslint-disable-next-line @typescript-eslint/no-unused-vars
-                  const { $id: _id, $collectionId: _cid, $databaseId: _did, $createdAt: _ca, $updatedAt: _ua, $permissions: _p, ...rawData } = doc as Record<string, unknown>;
-
-                  const cleanData: Record<string, unknown> = {};
-                  for (const [k, v] of Object.entries(rawData)) {
-                    if (v !== null && v !== undefined) {
-                      cleanData[k] = v;
-                    }
-                  }
-
-                  await services.databases.createDocument({
-                    databaseId: destDbId,
-                    collectionId: destCollId,
-                    documentId: sourceDocId,
-                    data: cleanData,
-                  });
-                  remapper.addMapping("document", sourceDocId, sourceDocId);
-                  result.created += 1;
-                  importedCount++;
-                } catch (error) {
-                  const msg = error instanceof Error ? error.message : "Unknown error";
-                  result.errors.push(`Document ${collId}/${sourceDocId}: ${msg}`);
-                  result.status = "partial";
-                  failedCount++;
-                  logger.error({ docId: sourceDocId, collId, error: msg, keys: Object.keys(doc).filter((k) => !k.startsWith("$")) }, "Failed to create document");
-                }
-              }
+              await services.databases.getDocument({
+                databaseId: destDbId,
+                collectionId: destCollId,
+                documentId: sourceDocId,
+              });
+              result.skipped += 1;
+              continue;
             } catch {
-              // Skip invalid lines
+              // Document does not exist in target — create it below.
+            }
+
+            // Se descartan los campos de sistema no restaurables; $permissions
+            // se extrae para remapearla y pasarla explícitamente (M5).
+            // eslint-disable-next-line @typescript-eslint/no-unused-vars
+            const { $id: _docId, $collectionId: _cid, $databaseId: _did, $createdAt: _ca, $updatedAt: _ua, $permissions, ...rawData } = doc;
+
+            const cleanData: Record<string, unknown> = {};
+            for (const [k, v] of Object.entries(rawData)) {
+              if (v !== null && v !== undefined) {
+                cleanData[k] = v;
+              }
+            }
+
+            try {
+              await services.databases.createDocument({
+                databaseId: destDbId,
+                collectionId: destCollId,
+                documentId: sourceDocId,
+                data: cleanData,
+                ...($permissions !== undefined
+                  ? { permissions: remapPermissionStrings($permissions, remapper) }
+                  : {}),
+              });
+              remapper.addMapping("document", sourceDocId, sourceDocId);
+              result.created += 1;
+              importedCount++;
+            } catch (error) {
+              if (isDuplicateError(error)) {
+                result.skipped += 1;
+              } else {
+                const msg = error instanceof Error ? error.message : "Unknown error";
+                result.errors.push(`Document ${collId}/${sourceDocId}: ${msg}`);
+                result.status = "partial";
+                logger.error({ docId: sourceDocId, collId, error: msg, keys: Object.keys(rawData) }, "Failed to create document");
+              }
             }
           }
 
-          logger.info({ collId, imported: importedCount, skipped: result.skipped, failedCount, total: docLines.length }, "Collection import summary");
-        } catch {
-          logger.warn({ dbId, collId, docsPath }, "No documents file found");
+          if (invalidLines > 0) {
+            result.errors.push(`databases/${dbDir}/collection_${collId}: ${invalidLines} línea(s) NDJSON inválida(s).`);
+            result.status = "partial";
+          }
+
+          logger.info({ dbId, collId, imported: importedCount, format: isOldFormat ? "old" : "new" }, "Collection import summary");
+        } catch (error) {
+          if (isNotFoundError(error)) {
+            logger.warn({ dbId, collId, docsPath }, "No documents file found");
+          } else {
+            logger.warn(
+              { dbId, collId, docsPath, error: error instanceof Error ? error.message : String(error) },
+              "Failed reading documents file",
+            );
+          }
         }
       }
     }

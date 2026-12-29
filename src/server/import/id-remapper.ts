@@ -1,5 +1,10 @@
-import { readFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { accessSync, constants, mkdirSync } from "node:fs";
+import { access, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { z } from "zod";
+
+import { logger } from "../utils/logger";
 
 /** Mapeo de un ID de origen a su equivalente en el destino, usado durante la importación. */
 export type IdMapping = {
@@ -8,16 +13,77 @@ export type IdMapping = {
   /** ID del recurso en el servidor de destino (asignado tras la creación). */
   destination: string;
   /** Tipo de recurso al que pertenece el mapeo. */
-  type: "user" | "team" | "database" | "collection" | "bucket" | "function" | "topic" | "document" | "provider";
+  type: "user" | "team" | "database" | "collection" | "bucket" | "file" | "document";
 };
 
+const idMappingSchema = z.object({
+  source: z.string().min(1),
+  destination: z.string().min(1),
+  type: z.enum(["user", "team", "database", "collection", "bucket", "file", "document"]),
+});
+
+/** Esquema Zod del almacén de mapeos persistido en disco (validación en el borde). */
+const idRemapStoreSchema = z.looseObject({
+  mappings: z.array(idMappingSchema),
+  createdAt: z.string().min(1),
+});
+
 /** Almacén serializable de todos los mapeos de IDs generados durante una importación. */
-export type IdRemapStore = {
-  /** Lista de todos los mapeos de IDs. */
-  mappings: IdMapping[];
-  /** Timestamp ISO 8601 de cuándo se creó el almacén. */
-  createdAt: string;
+export type IdRemapStore = z.infer<typeof idRemapStoreSchema>;
+
+/** Identidad del proyecto destino sobre la que se indexa el archivo de mapeos. */
+export type MappingsTarget = {
+  /** Endpoint de Appwrite destino. */
+  endpoint: string;
+  /** ID del proyecto destino. */
+  projectId: string;
 };
+
+/** Nombre del archivo de mapeos que los backups antiguos guardaban dentro de sí mismos. */
+const LEGACY_MAPPINGS_FILENAME = "import-id-mappings.json";
+
+/**
+ * Resuelve el directorio `id-mappings/` fuera del backup, probando los mismos
+ * candidatos que el resto de la aplicación (BACKUP_OUTPUT_DIR → /data →
+ * `<cwd>/.data`). No depende del backup: quien controla el volumen del backup
+ * no debe poder controlar los mapeos de IDs.
+ *
+ * @returns Ruta absoluta del directorio, o `null` si ningún candidato es escribible.
+ */
+function resolveMappingsDirectory(): string | null {
+  const candidates = [
+    process.env.BACKUP_OUTPUT_DIR,
+    "/data",
+    path.resolve(process.cwd(), ".data"),
+  ].filter((value): value is string => typeof value === "string" && value.length > 0);
+
+  for (const candidate of candidates) {
+    const dir = path.join(candidate, "id-mappings");
+    try {
+      mkdirSync(dir, { recursive: true });
+      accessSync(dir, constants.W_OK);
+      return dir;
+    } catch {
+      // try next candidate
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Calcula la ruta del archivo de mapeos para un proyecto destino.
+ *
+ * El nombre se deriva de `sha256(endpoint + projectId)` para que distintos
+ * destinos compartan el directorio sin colisionar, y el endpoint/projectId
+ * nunca aparezcan en claro en el nombre del archivo.
+ */
+function mappingsFilePath(target: MappingsTarget): string | null {
+  const dir = resolveMappingsDirectory();
+  if (dir === null) return null;
+  const key = createHash("sha256").update(`${target.endpoint}\n${target.projectId}`, "utf8").digest("hex");
+  return path.join(dir, `${key}.json`);
+}
 
 /**
  * Mapa bidireccional para reasignar IDs durante la importación.
@@ -27,7 +93,9 @@ export type IdRemapStore = {
  * Permite consultas en ambas direcciones para resolver referencias cruzadas
  * durante el proceso de importación.
  *
- * Se puede serializar a disco con {@link save} y restaurar con {@link IdRemapper.load}.
+ * Los mapeos se persisten FUERA del directorio del backup (ver
+ * {@link resolveMappingsDirectory}): el backup es entrada no confiable y no
+ * debe poder redirigir la importación hacia recursos preexistentes del destino.
  */
 export class IdRemapper {
   private mappings: Map<string, Map<string, string>> = new Map();
@@ -99,18 +167,87 @@ export class IdRemapper {
   }
 
   /**
-   * Serializa todos los mapeos de IDs a un archivo JSON en disco.
+   * Carga un IdRemapper desde el archivo de mapeos persistido fuera del backup.
    *
-   * Escribe un archivo `import-id-mappings.json` en la raíz del backup
-   * con todos los mapeos acumulados (source → destination) agrupados por tipo.
-   * El archivo incluye un timestamp de creación (`createdAt`) para referencia.
+   * El archivo se indexa por `sha256(endpoint + projectId)` del destino. Si no
+   * existe (primera importación a ese destino), el remapper queda vacío. Si
+   * existe pero es JSON inválido o no pasa la validación Zod, se registra un
+   * warning y se continua con un remapper vacío (nunca se confía en un archivo
+   * corrupto o inesperado).
    *
-   * El archivo sobrescribe cualquier versión previa del mismo.
+   * Por compatibilidad, si el backup contiene el archivo antiguo
+   * `import-id-mappings.json` dentro de sí mismo, se ignora con un log informativo:
+   * los mapeos viven ahora fuera del backup.
    *
-   * @param backupRoot - Ruta al directorio raíz del backup donde se escribirá el archivo.
-   * @returns Promise que se resuelve al completar la escritura del archivo.
+   * @param options - Ruta del backup (solo para detectar el archivo legacy) e identidad del destino.
+   * @returns Promise que se resuelve con el IdRemapper cargado (o vacío).
    */
-  async save(backupRoot: string): Promise<void> {
+  static async load(options: { backupRoot: string; endpoint: string; projectId: string }): Promise<IdRemapper> {
+    const remapper = new IdRemapper();
+
+    try {
+      await access(path.join(options.backupRoot, LEGACY_MAPPINGS_FILENAME));
+      logger.info(
+        { backupRoot: options.backupRoot },
+        "Ignoring legacy import-id-mappings.json inside the backup; mappings now live outside it",
+      );
+    } catch {
+      // No legacy mappings file in the backup
+    }
+
+    const filePath = mappingsFilePath({ endpoint: options.endpoint, projectId: options.projectId });
+    if (filePath === null) {
+      logger.warn("No writable id-mappings directory available; starting with an empty remapper");
+      return remapper;
+    }
+
+    let content: string;
+    try {
+      content = await readFile(filePath, "utf8");
+    } catch {
+      // No mappings yet for this target — normal on first import.
+      return remapper;
+    }
+
+    let json: unknown;
+    try {
+      json = JSON.parse(content) as unknown;
+    } catch {
+      logger.warn({ filePath }, "Id mappings file is not valid JSON; starting with an empty remapper");
+      return remapper;
+    }
+
+    const parsed = idRemapStoreSchema.safeParse(json);
+    if (!parsed.success) {
+      logger.warn(
+        { filePath, issueCount: parsed.error.issues.length },
+        "Id mappings file failed Zod validation; starting with an empty remapper",
+      );
+      return remapper;
+    }
+
+    for (const mapping of parsed.data.mappings) {
+      remapper.addMapping(mapping.type, mapping.source, mapping.destination);
+    }
+
+    return remapper;
+  }
+
+  /**
+   * Serializa todos los mapeos de IDs a un archivo JSON fuera del backup.
+   *
+   * Escribe en `<mappingsDir>/<sha256(endpoint+projectId)>.json` de forma atómica
+   * (`*.tmp` + rename), sobrescribiendo cualquier versión previa para el mismo destino.
+   *
+   * @param target - Identidad del proyecto destino (endpoint + projectId).
+   * @throws Error si ningún candidato de directorio es escribible.
+   */
+  async save(target: MappingsTarget): Promise<void> {
+    const filePath = mappingsFilePath(target);
+    if (filePath === null) {
+      throw new Error("No writable id-mappings directory available to save mappings.");
+    }
+
     const store: IdRemapStore = {
       mappings: [],
       createdAt: new Date().toISOString(),
@@ -122,62 +259,35 @@ export class IdRemapper {
       }
     }
 
-    const filePath = path.join(backupRoot, "import-id-mappings.json");
-    const { writeFile } = await import("node:fs/promises");
-    await writeFile(filePath, JSON.stringify(store, null, 2), "utf8");
-  }
-
-  /**
-   * Carga un IdRemapper desde un archivo de mapeos persistido en disco.
-   *
-   * Intenta leer el archivo `import-id-mappings.json` de la raíz del backup.
-   * Si el archivo no existe, no es válido JSON o falla por cualquier motivo,
-   * devuelve un IdRemapper vacío sin lanzar excepciones.
-   *
-   * @param backupRoot - Ruta al directorio raíz del backup que contiene el archivo de mapeos.
-   * @returns Promise que se resuelve con un IdRemapper (con los mappings cargados o vacío).
-   */
-  static async load(backupRoot: string): Promise<IdRemapper> {
-    const remapper = new IdRemapper();
-    try {
-      const content = await readFile(path.join(backupRoot, "import-id-mappings.json"), "utf8");
-      const store = JSON.parse(content) as IdRemapStore;
-      for (const mapping of store.mappings) {
-        remapper.addMapping(mapping.type, mapping.source, mapping.destination);
-      }
-    } catch {
-      // No existing mappings
-    }
-    return remapper;
+    await mkdir(path.dirname(filePath), { recursive: true });
+    const tmpPath = `${filePath}.${process.pid}.tmp`;
+    await writeFile(tmpPath, JSON.stringify(store, null, 2), "utf8");
+    await rename(tmpPath, filePath);
   }
 }
 
 /**
- * Reemplaza referencias a IDs de usuarios y teams en un texto usando los mapeos del remapper.
+ * Remapea los IDs de usuario y equipo referenciados en strings de permisos de Appwrite.
  *
- * Busca y reemplaza patrones del tipo `user:<sourceId>` y `team:<sourceId>` con
- * sus IDs destino correspondientes. Para usuarios, también reemplaza el patrón
- * JSON `"userId":"<sourceId>"` por `"userId":"<destId>"`.
+ * Busca patrones `user:<id>` y `team:<id>` y sustituye el ID de origen por el
+ * ID de destino cuando existe mapeo. Los IDs sin mapeo (y los permisos `role:*`)
+ * se conservan tal cual. El matching respeta los límites del ID (caracteres
+ * `[A-Za-z0-9._-]`), por lo que un ID prefijo de otro no se remapea erróneamente.
  *
- * La función es útil para traducir IDs en documentos exportados, URLs de archivos,
- * permisos u otros campos de texto que contengan referencias a usuarios o teams
- * originales.
- *
- * @param text - Texto de entrada donde se realizarán los reemplazos.
- * @param remapper - Instancia de IdRemapper con los mapeos de user y team cargados.
- * @returns El texto con todas las referencias a IDs originales reemplazadas por los IDs destino.
+ * @param permissions - Array de strings de permisos Appwrite (ej. `["user:abc123", "role:member"]`).
+ * @param remapper - Instancia de IdRemapper con los mapeos de user y team.
+ * @returns Nuevo array con los permisos actualizados.
  */
-export function remapText(text: string, remapper: IdRemapper): string {
-  let result = text;
+export function remapPermissionStrings(permissions: readonly string[], remapper: IdRemapper): string[] {
+  return permissions.map((permission) => {
+    const withUsers = permission.replace(/user:([A-Za-z0-9._-]+)/g, (match, userId: string) => {
+      const destination = remapper.getDestination("user", userId);
+      return destination !== undefined ? `user:${destination}` : match;
+    });
 
-  for (const [sourceId, destId] of remapper.getAll("user")) {
-    result = result.replaceAll(`user:${sourceId}`, `user:${destId}`);
-    result = result.replaceAll(`"userId":"${sourceId}"`, `"userId":"${destId}"`);
-  }
-
-  for (const [sourceId, destId] of remapper.getAll("team")) {
-    result = result.replaceAll(`team:${sourceId}`, `team:${destId}`);
-  }
-
-  return result;
+    return withUsers.replace(/team:([A-Za-z0-9._-]+)/g, (match, teamId: string) => {
+      const destination = remapper.getDestination("team", teamId);
+      return destination !== undefined ? `team:${destination}` : match;
+    });
+  });
 }

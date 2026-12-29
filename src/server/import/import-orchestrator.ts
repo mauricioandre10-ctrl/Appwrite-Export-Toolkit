@@ -1,15 +1,15 @@
-import pino from "pino";
 import type { AppwriteServices } from "../appwrite/client";
 import type { AppwriteConfig } from "../appwrite/config";
 import { resolveManagedBackupPath } from "../backups/catalog";
+import { logger } from "../utils/logger";
+import { validateBackup } from "../validators/backup-validator";
 import { IdRemapper } from "./id-remapper";
 import { importAuth } from "./modules/auth-importer";
 import { importDatabases } from "./modules/database-importer";
 import { importStorage } from "./modules/storage-importer";
 import type { ImportModuleResult } from "./modules/auth-importer";
+import { TempPasswordStore } from "./temp-passwords";
 import { updateJob } from "./progress-store";
-
-const log = pino({ level: "info" });
 
 /**
  * Tipo que define la selección de módulos para importar.
@@ -37,6 +37,10 @@ export type ImportResult = {
   startedAt: string;
   /** Fecha y hora de finalización de la importación */
   finishedAt: string;
+  /** Errores de validación del backup (presente cuando la validación abortó la importación). */
+  validationErrors?: string[];
+  /** `true` si la validación del backup se omitió explícitamente vía `skipValidation`. */
+  validationSkipped?: boolean;
 };
 
 const RESTORE_ORDER = ["auth", "databases", "storage"];
@@ -48,23 +52,54 @@ const MODULE_WEIGHTS: Record<string, number> = {
 };
 
 /**
- * Parsea y valida una selección de importación desde un string.
- * Convierte el valor a un ImportSelection válido, filtrando módulos no soportados.
+ * Parsea y valida una selección de importación desde un string (A8, fail-closed).
  *
- * @param input - String con la selección de módulos (puede ser "all" o lista separada por comas)
- * @returns La selección validada de importación con los módulos a restaurar
+ * - `"all"` o `undefined` → todos los módulos en orden de restauración.
+ * - Lista separada por comas → se normaliza (trim + lowercase), se deduplica y
+ *   se conserva el orden indicado.
+ * - Cualquier módulo desconocido → `Error` con la lista de desconocidos (nunca
+ *   hay fallback silencioso a "importar todo": un typo ya no importa de más).
+ * - Selección vacía tras el parseo (p. ej. `""`) → `Error`.
+ *
+ * @param input - String con la selección de módulos (puede ser "all" o lista separada por comas), o undefined.
+ * @returns La selección validada de importación con los módulos a restaurar.
+ * @throws Error si hay módulos desconocidos o la selección queda vacía.
  */
-export function parseImportSelection(input: string): ImportSelection {
-  if (input === "all") {
+export function parseImportSelection(input: string | undefined): ImportSelection {
+  if (input === undefined || input === "all") {
     return { modules: [...RESTORE_ORDER] };
   }
 
-  const modules = input
-    .split(",")
-    .map((m) => m.trim().toLowerCase())
-    .filter((m) => RESTORE_ORDER.includes(m));
+  const modules: string[] = [];
+  const unknown: string[] = [];
 
-  return { modules: modules.length > 0 ? modules : [...RESTORE_ORDER] };
+  for (const raw of input.split(",")) {
+    const name = raw.trim().toLowerCase();
+    if (name.length === 0) continue;
+
+    if (!RESTORE_ORDER.includes(name)) {
+      unknown.push(name);
+      continue;
+    }
+    if (!modules.includes(name)) {
+      modules.push(name);
+    }
+  }
+
+  if (unknown.length > 0) {
+    throw new Error(
+      `Módulos de importación desconocidos: ${unknown.join(", ")}. ` +
+        `Módulos válidos: ${RESTORE_ORDER.join(", ")} (o "all").`,
+    );
+  }
+
+  if (modules.length === 0) {
+    throw new Error(
+      `Selección de importación vacía. Indica módulos separados por comas (${RESTORE_ORDER.join(", ")}) o "all".`,
+    );
+  }
+
+  return { modules };
 }
 
 /**
@@ -109,13 +144,20 @@ function computePercent(modules: string[], completedIndex: number): number {
  * Orquesta el proceso completo de importación de backup hacia Appwrite.
  * Restaura los módulos seleccionados desde un backup existente, manejando el remapeo de IDs.
  *
+ * **Validación (C4):** el backup en disco es entrada no confiable, por lo que
+ * `importBackup` ejecuta `validateBackup(backupRoot)` al inicio y ABORTA con
+ * `status: "failed"` y los errores listados en `validationErrors` si el backup
+ * no pasa. La única forma de omitirla es el parámetro explícito
+ * {@link ImportBackupInput.skipValidation}, pensado para casos documentados.
+ *
+ * **Mapeos de IDs (A6):** se cargan y guardan FUERA del directorio del backup,
+ * indexados por `sha256(endpoint + projectId)` del destino.
+ *
+ * **Contraseñas temporales (C2):** el módulo auth genera contraseñas aleatorias
+ * por usuario y las persiste una sola vez en
+ * `<dirname(backupRoot)>/.temp-passwords/<jobId>.json` (permisos 0600).
+ *
  * @param input - Objeto con los parámetros de configuración para la importación
- * @param input.selection - Selección de módulos a importar
- * @param input.config - Configuración de conexión con Appwrite destino
- * @param input.services - Servicios configurados de Appwrite para realizar las llamadas API
- * @param input.backupPath - Ruta del backup a importar
- * @param input.jobId - ID opcional del job para seguimiento de progreso
- * @param input.onProgress - Callback opcional para reportar progreso de la importación
  * @returns Resultado completo de la importación realizada con estadísticas por módulo
  */
 export async function importBackup(input: {
@@ -124,18 +166,19 @@ export async function importBackup(input: {
   services: AppwriteServices;
   backupPath: string;
   jobId?: string;
+  /**
+   * Omisión EXPLÍCITA de la validación de integridad del backup (C4).
+   *
+   * Solo debe activarse en casos documentados (p. ej. un flag de CLI de
+   * emergencia cuando el manifest de checksums se perdió pero el operador
+   * confía en el origen). Por defecto el import valida el backup completo y
+   * aborta si no pasa.
+   */
+  skipValidation?: boolean;
   onProgress?: (percent: number, phase: string, module: string) => void;
 }): Promise<ImportResult> {
-  const { selection, config, services, backupPath, jobId } = input;
+  const { selection, config, services, backupPath, jobId, skipValidation = false } = input;
   const backupRoot = resolveManagedBackupPath(config.BACKUP_OUTPUT_DIR, backupPath);
-  const remapper = await IdRemapper.load(backupRoot);
-
-  log.info({ backupPath, modules: selection.modules, targetEndpoint: config.APPWRITE_ENDPOINT }, "Starting import");
-
-  if (jobId !== undefined) {
-    await updateJob(jobId, { status: "running", phase: "loading metadata", module: "", percent: 0 });
-  }
-  input.onProgress?.(0, "loading metadata", "");
 
   const result: ImportResult = {
     backupId: backupPath,
@@ -145,6 +188,53 @@ export async function importBackup(input: {
     startedAt: new Date().toISOString(),
     finishedAt: "",
   };
+
+  logger.info({ backupPath, modules: selection.modules, targetEndpoint: config.APPWRITE_ENDPOINT }, "Starting import");
+
+  if (jobId !== undefined) {
+    await updateJob(jobId, { status: "running", phase: "validating backup", module: "", percent: 0 });
+  }
+  input.onProgress?.(0, "validating backup", "");
+
+  if (skipValidation) {
+    result.validationSkipped = true;
+    logger.warn({ backupPath }, "Backup validation SKIPPED (skipValidation=true); importing an unvalidated backup");
+  } else {
+    const validation = await validateBackup(backupRoot);
+    if (!validation.ok) {
+      const errors = validation.issues
+        .filter((issue) => issue.severity === "error")
+        .map((issue) =>
+          issue.path !== undefined ? `${issue.code}: ${issue.message} (${issue.path})` : `${issue.code}: ${issue.message}`,
+        );
+
+      result.status = "failed";
+      result.validationErrors = errors;
+      result.finishedAt = new Date().toISOString();
+
+      logger.error({ backupPath, errorCount: errors.length }, "Import aborted: backup validation failed");
+
+      if (jobId !== undefined) {
+        await updateJob(jobId, {
+          status: "running",
+          phase: "validation failed",
+          module: "",
+          percent: 0,
+          detail: errors[0] ?? "",
+        });
+      }
+
+      return result;
+    }
+  }
+
+  const remapper = await IdRemapper.load({
+    backupRoot,
+    endpoint: config.APPWRITE_ENDPOINT,
+    projectId: config.APPWRITE_PROJECT_ID,
+  });
+
+  const passwordStore = new TempPasswordStore(backupRoot, jobId);
 
   for (let i = 0; i < selection.modules.length; i++) {
     const moduleName = selection.modules[i]!;
@@ -156,15 +246,15 @@ export async function importBackup(input: {
     }
     input.onProgress?.(percent, "importing", moduleName);
 
-    log.info({ moduleName }, "Importing module");
+    logger.info({ moduleName }, "Importing module");
 
     try {
       switch (moduleName) {
         case "auth":
-          moduleResult = await importAuth(services, backupRoot, remapper);
+          moduleResult = await importAuth(services, backupRoot, remapper, passwordStore);
           break;
         case "databases":
-          moduleResult = await importDatabases(services, backupRoot, remapper, log);
+          moduleResult = await importDatabases(services, backupRoot, remapper);
           break;
         case "storage":
           moduleResult = await importStorage(services, backupRoot, remapper);
@@ -191,7 +281,7 @@ export async function importBackup(input: {
 
     result.modules.push(moduleResult);
 
-    log.info({ moduleName, status: moduleResult.status, created: moduleResult.created, skipped: moduleResult.skipped, errors: moduleResult.errors.length }, "Module import complete");
+    logger.info({ moduleName, status: moduleResult.status, created: moduleResult.created, skipped: moduleResult.skipped, errors: moduleResult.errors.length }, "Module import complete");
 
     if (moduleResult.status === "failed") {
       result.status = "failed";
@@ -203,12 +293,16 @@ export async function importBackup(input: {
   result.finishedAt = new Date().toISOString();
 
   try {
-    await remapper.save(backupRoot);
-  } catch {
+    await remapper.save({ endpoint: config.APPWRITE_ENDPOINT, projectId: config.APPWRITE_PROJECT_ID });
+  } catch (error) {
     // Best effort - remapper save failure doesn't affect import result
+    logger.warn(
+      { error: error instanceof Error ? error.message : String(error) },
+      "Id mappings save failed; the import result is unaffected but the next import will not reuse these mappings",
+    );
   }
 
-  log.info({ status: result.status, totalCreated: result.modules.reduce((a, m) => a + m.created, 0) }, "Import finished");
+  logger.info({ status: result.status, totalCreated: result.modules.reduce((a, m) => a + m.created, 0) }, "Import finished");
 
   return result;
 }
