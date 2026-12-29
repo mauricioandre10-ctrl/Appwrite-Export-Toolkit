@@ -1,7 +1,8 @@
 "use client";
 
-import { useState, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 
+import { toFriendlyApiError } from "@/components/api-error";
 import type { BackupSummary } from "@/server/backups/catalog";
 
 type JobProgress = {
@@ -30,15 +31,59 @@ function getPhaseInfo(phase: string): PhaseInfo {
   return PHASE_LABELS[phase] ?? { label: phase, emoji: "⏳" };
 }
 
+/** Labels consistentes con schedule-form-dialog.tsx para los módulos soportados. */
+const MODULE_LABELS: Record<string, string> = {
+  all: "Todos los módulos",
+  auth: "Solo Auth (usuarios)",
+  databases: "Solo Bases de datos",
+  storage: "Solo Storage",
+};
+
+const SHORT_MODULE_LABELS: Record<string, string> = {
+  auth: "Auth",
+  databases: "Bases de datos",
+  storage: "Storage",
+};
+
+type BackupHealth = "complete" | "partial" | "failed";
+
+/** Deriva el estado global de un backup a partir del estado de cada módulo exportado. */
+function getBackupHealth(summary: BackupSummary): BackupHealth {
+  const statuses = Object.values(summary.moduleStatus);
+  if (statuses.some((status) => status === "failed")) {
+    return "failed";
+  }
+  if (statuses.some((status) => status !== "complete")) {
+    return "partial";
+  }
+  return "complete";
+}
+
+const HEALTH_SUFFIX: Record<Exclude<BackupHealth, "complete">, string> = {
+  partial: " — ⚠ parcial",
+  failed: " — ✗ fallido",
+};
+
+/** Nombres de los módulos afectados (fallidos o no completos) de un backup. */
+function affectedModuleNames(summary: BackupSummary, health: BackupHealth): string[] {
+  return Object.entries(summary.moduleStatus)
+    .filter(([, status]) => (health === "failed" ? status === "failed" : status !== "complete"))
+    .map(([moduleName]) => SHORT_MODULE_LABELS[moduleName] ?? moduleName);
+}
+
+/** Formatea una fecha ISO en la hora local del navegador; devuelve "—" si es inválida. */
 function formatDate(value: string): string {
   try {
-    return new Intl.DateTimeFormat("es", {
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) {
+      return "—";
+    }
+    return new Intl.DateTimeFormat("es-ES", {
       dateStyle: "medium",
       timeStyle: "short",
-      timeZone: "UTC",
-    }).format(new Date(value));
+    }).format(date);
   } catch {
-    return value;
+    return "—";
   }
 }
 
@@ -57,6 +102,13 @@ export function ImportPanel({
   const [selectedBackup, setSelectedBackup] = useState("");
   const [selectedModule, setSelectedModule] = useState("all");
   const esRef = useRef<EventSource | null>(null);
+  const runningRef = useRef(false);
+
+  useEffect(() => {
+    return () => {
+      esRef.current?.close();
+    };
+  }, []);
 
   async function handleImport(e: React.FormEvent) {
     e.preventDefault();
@@ -68,6 +120,7 @@ export function ImportPanel({
     }
 
     setLoading(true);
+    runningRef.current = true;
     setProgress(null);
     setErrorMsg(null);
 
@@ -86,8 +139,7 @@ export function ImportPanel({
       });
 
       if (!res.ok) {
-        const txt = await res.text();
-        throw new Error(`HTTP ${res.status}: ${txt}`);
+        throw new Error(await toFriendlyApiError(res, "No se pudo iniciar la importación."));
       }
 
       const data = (await res.json()) as { jobId: string };
@@ -106,6 +158,7 @@ export function ImportPanel({
         const p = JSON.parse(msg.data) as { redirectUrl: string };
         es.close();
         esRef.current = null;
+        runningRef.current = false;
         setLoading(false);
         window.location.href = p.redirectUrl;
       });
@@ -115,6 +168,7 @@ export function ImportPanel({
         const p = JSON.parse(msg.data) as { error: string };
         es.close();
         esRef.current = null;
+        runningRef.current = false;
         setLoading(false);
         setErrorMsg(p.error);
       });
@@ -122,22 +176,31 @@ export function ImportPanel({
       es.onerror = () => {
         if (!esRef.current) return;
         setTimeout(() => {
-          if (esRef.current === es && loading) {
+          if (esRef.current === es && runningRef.current) {
             es.close();
             esRef.current = null;
+            runningRef.current = false;
             setLoading(false);
             setErrorMsg("Conexión perdida con el servidor");
           }
         }, 5000);
       };
     } catch (err) {
+      runningRef.current = false;
       setLoading(false);
-      setErrorMsg(err instanceof Error ? err.message : "Unknown error");
+      setErrorMsg(err instanceof Error ? err.message : "Error desconocido.");
     }
   }
 
   const isFailed = errorMsg !== null;
   const isComplete = progress?.status === "completed";
+
+  const selectedSummary = backups.find((b) => b.backupId === selectedBackup);
+  const selectedHealth = selectedSummary ? getBackupHealth(selectedSummary) : null;
+  const affectedModules =
+    selectedSummary !== undefined && selectedHealth !== null && selectedHealth !== "complete"
+      ? affectedModuleNames(selectedSummary, selectedHealth)
+      : [];
 
   return (
     <div className="rounded-[2rem] border border-white/10 bg-white/[0.07] p-6 shadow-2xl shadow-black/30 backdrop-blur-xl">
@@ -163,7 +226,7 @@ export function ImportPanel({
       </div>
 
       <p className="mt-2 text-sm leading-6 text-slate-300">
-        Selecciona el backup y los modulos. Orden: auth → databases → storage.
+        Selecciona el backup y los módulos. Orden: Auth → Bases de datos → Storage.
       </p>
 
       <form onSubmit={handleImport} className="mt-6 space-y-4">
@@ -177,16 +240,46 @@ export function ImportPanel({
             disabled={loading}
           >
             <option value="">Seleccionar backup...</option>
-            {backups.map((b) => (
-              <option key={b.backupId} value={b.backupId}>
-                {b.backupId} — {formatDate(b.exportedAt)}
-              </option>
-            ))}
+            {backups.map((b) => {
+              const health = getBackupHealth(b);
+              return (
+                <option key={b.backupId} value={b.backupId}>
+                  {b.backupId} — {formatDate(b.exportedAt)}
+                  {health === "complete" ? "" : HEALTH_SUFFIX[health]}
+                </option>
+              );
+            })}
           </select>
         </label>
 
+        {backups.length === 0 && (
+          <p className="text-xs text-slate-500">
+            No hay backups disponibles todavía. Lanza un export primero.
+          </p>
+        )}
+        {selectedHealth === "failed" && (
+          <p
+            role="status"
+            className="rounded-xl border border-red-300/30 bg-red-300/10 px-3 py-2 text-xs text-red-200"
+          >
+            ✗ Este backup se exportó con módulos fallidos
+            {affectedModules.length > 0 ? ` (${affectedModules.join(", ")})` : ""}. Si lo importas, la
+            restauración puede fallar o quedar incompleta.
+          </p>
+        )}
+        {selectedHealth === "partial" && (
+          <p
+            role="status"
+            className="rounded-xl border border-amber-300/30 bg-amber-300/10 px-3 py-2 text-xs text-amber-200"
+          >
+            ⚠ Este backup es parcial
+            {affectedModules.length > 0 ? ` (${affectedModules.join(", ")})` : ""}: algunos módulos pueden
+            estar incompletos.
+          </p>
+        )}
+
         <label className="block">
-          <span className="text-xs font-semibold tracking-wider text-slate-400 uppercase">Modulos</span>
+          <span className="text-xs font-semibold tracking-wider text-slate-400 uppercase">Módulos</span>
           <select
             value={selectedModule}
             onChange={(e) => setSelectedModule(e.target.value)}
@@ -195,7 +288,7 @@ export function ImportPanel({
           >
             {modules.map((m) => (
               <option key={m} value={m}>
-                {m === "all" ? "Todos (orden automático)" : m}
+                {m === "all" ? `${MODULE_LABELS.all} (orden automático)` : (MODULE_LABELS[m] ?? m)}
               </option>
             ))}
           </select>
@@ -220,18 +313,19 @@ export function ImportPanel({
       </form>
 
       {(loading || progress) && !isFailed && (
-        <div className="mt-5 rounded-2xl border border-sky-300/20 bg-gradient-to-br from-sky-300/[0.08] to-cyan-300/[0.04] p-4">
+        <div
+          role="status"
+          aria-live="polite"
+          className="mt-5 rounded-2xl border border-sky-300/20 bg-gradient-to-br from-sky-300/[0.08] to-cyan-300/[0.04] p-4"
+        >
           <div className="mb-3 flex items-center justify-between">
             <div className="flex items-center gap-2.5">
               <span className="text-xl">{getPhaseInfo(progress?.phase ?? "preparando").emoji}</span>
               <div>
                 <p className="text-sm font-semibold text-white">
                   {getPhaseInfo(progress?.phase ?? "preparando").label}
-                  {progress?.module && progress.module !== "all" && (
-                    <span className="ml-1.5 text-slate-400">· {progress.module}</span>
-                  )}
-                  {progress?.module === "all" && (
-                    <span className="ml-1.5 text-slate-400">· todos los módulos</span>
+                  {progress?.module && (
+                    <span className="ml-1.5 text-slate-400">· {MODULE_LABELS[progress.module] ?? progress.module}</span>
                   )}
                 </p>
                 <p className="text-[11px] text-slate-500">
@@ -258,7 +352,7 @@ export function ImportPanel({
       )}
 
       {isFailed && (
-        <div className="mt-4 flex items-start gap-3 rounded-2xl border border-red-300/30 bg-red-300/10 p-4">
+        <div role="alert" className="mt-4 flex items-start gap-3 rounded-2xl border border-red-300/30 bg-red-300/10 p-4">
           <div className="grid size-8 shrink-0 place-items-center rounded-full bg-red-400/20">
             <svg className="h-4 w-4 text-red-300" viewBox="0 0 16 16" fill="none">
               <path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />

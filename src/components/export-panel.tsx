@@ -1,6 +1,8 @@
 "use client";
 
-import { useState, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
+
+import { toFriendlyApiError } from "@/components/api-error";
 
 type JobProgress = {
   jobId: string;
@@ -29,6 +31,14 @@ function getPhaseInfo(phase: string): PhaseInfo {
   return PHASE_LABELS[phase] ?? { label: phase, emoji: "⏳" };
 }
 
+/** Labels consistentes con schedule-form-dialog.tsx para los módulos soportados. */
+const MODULE_LABELS: Record<string, string> = {
+  all: "Todos los módulos",
+  auth: "Solo Auth (usuarios)",
+  databases: "Solo Bases de datos",
+  storage: "Solo Storage",
+};
+
 /** Panel principal para lanzar exports de módulos con progreso en tiempo real vía SSE. */
 export function ExportPanel({ configError }: { configError: string | null }) {
   const modules = ["all", "auth", "databases", "storage"];
@@ -37,6 +47,13 @@ export function ExportPanel({ configError }: { configError: string | null }) {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [activeModule, setActiveModule] = useState<string | null>(null);
   const esRef = useRef<EventSource | null>(null);
+  const runningRef = useRef(false);
+
+  useEffect(() => {
+    return () => {
+      esRef.current?.close();
+    };
+  }, []);
 
   async function startExport(module: string) {
     if (configError !== null || loading) return;
@@ -47,6 +64,7 @@ export function ExportPanel({ configError }: { configError: string | null }) {
     }
 
     setLoading(true);
+    runningRef.current = true;
     setActiveModule(module);
     setProgress(null);
     setErrorMsg(null);
@@ -66,8 +84,7 @@ export function ExportPanel({ configError }: { configError: string | null }) {
       });
 
       if (!res.ok) {
-        const txt = await res.text();
-        throw new Error(`HTTP ${res.status}: ${txt}`);
+        throw new Error(await toFriendlyApiError(res, "No se pudo iniciar el export."));
       }
 
       const data = (await res.json()) as { jobId: string };
@@ -86,6 +103,7 @@ export function ExportPanel({ configError }: { configError: string | null }) {
         const p = JSON.parse(msg.data) as { redirectUrl: string };
         es.close();
         esRef.current = null;
+        runningRef.current = false;
         setLoading(false);
         window.location.href = p.redirectUrl;
       });
@@ -95,6 +113,7 @@ export function ExportPanel({ configError }: { configError: string | null }) {
         const p = JSON.parse(msg.data) as { error: string };
         es.close();
         esRef.current = null;
+        runningRef.current = false;
         setLoading(false);
         setErrorMsg(p.error);
       });
@@ -105,17 +124,19 @@ export function ExportPanel({ configError }: { configError: string | null }) {
         // Show error only after a delay to allow reconnection.
         if (!esRef.current) return;
         setTimeout(() => {
-          if (esRef.current === es && loading) {
+          if (esRef.current === es && runningRef.current) {
             es.close();
             esRef.current = null;
+            runningRef.current = false;
             setLoading(false);
             setErrorMsg("Conexión perdida con el servidor");
           }
         }, 5000);
       };
     } catch (err) {
+      runningRef.current = false;
       setLoading(false);
-      setErrorMsg(err instanceof Error ? err.message : "Unknown error");
+      setErrorMsg(err instanceof Error ? err.message : "Error desconocido.");
     }
   }
 
@@ -187,9 +208,7 @@ export function ExportPanel({ configError }: { configError: string | null }) {
                     <path strokeLinecap="round" strokeLinejoin="round" d="M2.25 12.75V12A2.25 2.25 0 014.5 9.75h15A2.25 2.25 0 0121.75 12v.75m-8.69-6.44l-2.12-2.12a1.5 1.5 0 00-1.061-.44H4.5A2.25 2.25 0 002.25 6v12a2.25 2.25 0 002.25 2.25h15A2.25 2.25 0 0021.75 18V9a2.25 2.25 0 00-2.25-2.25h-5.379a1.5 1.5 0 01-1.06-.44z" />
                   </svg>
                 )}
-                <span className="capitalize">
-                  {m === "all" ? "Todo" : m === "databases" ? "Bases" : m}
-                </span>
+                <span className="leading-tight">{MODULE_LABELS[m] ?? m}</span>
               </span>
               {isActive && (
                 <div className="absolute bottom-0 left-0 right-0 h-0.5 bg-emerald-400/50">
@@ -202,18 +221,19 @@ export function ExportPanel({ configError }: { configError: string | null }) {
       </div>
 
       {(loading || progress) && !isFailed && (
-        <div className="mt-5 rounded-2xl border border-emerald-300/20 bg-gradient-to-br from-emerald-300/[0.08] to-cyan-300/[0.04] p-4">
+        <div
+          role="status"
+          aria-live="polite"
+          className="mt-5 rounded-2xl border border-emerald-300/20 bg-gradient-to-br from-emerald-300/[0.08] to-cyan-300/[0.04] p-4"
+        >
           <div className="mb-3 flex items-center justify-between">
             <div className="flex items-center gap-2.5">
               <span className="text-xl">{getPhaseInfo(progress?.phase ?? "preparando").emoji}</span>
               <div>
                 <p className="text-sm font-semibold text-white">
                   {getPhaseInfo(progress?.phase ?? "preparando").label}
-                  {progress?.module && progress.module !== "all" && (
-                    <span className="ml-1.5 text-slate-400">· {progress.module}</span>
-                  )}
-                  {progress?.module === "all" && (
-                    <span className="ml-1.5 text-slate-400">· todos los módulos</span>
+                  {progress?.module && (
+                    <span className="ml-1.5 text-slate-400">· {MODULE_LABELS[progress.module] ?? progress.module}</span>
                   )}
                 </p>
                 <p className="text-[11px] text-slate-500">
@@ -239,14 +259,14 @@ export function ExportPanel({ configError }: { configError: string | null }) {
           {progress && progress.percent > 0 && progress.percent < 100 && (
             <div className="mt-3 flex items-center gap-1.5 text-[11px] text-slate-500">
               <div className="h-1 w-1 animate-pulse rounded-full bg-emerald-400" />
-              <span>Espera unos segundos, no cierres esta pestana</span>
+              <span>Espera unos segundos, no cierres esta pestaña</span>
             </div>
           )}
         </div>
       )}
 
       {isFailed && (
-        <div className="mt-4 flex items-start gap-3 rounded-2xl border border-red-300/30 bg-red-300/10 p-4">
+        <div role="alert" className="mt-4 flex items-start gap-3 rounded-2xl border border-red-300/30 bg-red-300/10 p-4">
           <div className="grid size-8 shrink-0 place-items-center rounded-full bg-red-400/20">
             <svg className="h-4 w-4 text-red-300" viewBox="0 0 16 16" fill="none">
               <path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
