@@ -132,3 +132,45 @@ Commits atómicos por área (fix-a, fix-b, fix-c, deps, docs). Ningún deploy/pr
 - **Pendiente de decisión del usuario**: merge/despliegue de esta rama en producción
   (Dokploy). Al desplegar: las sesiones existentes se invalidarán (re-login) y el formato
   de `backupId` añade un sufijo de entropía (los backups viejos siguen listables).
+
+---
+
+## Frontend: la UI refleja los nuevos estados (29/12/2026)
+
+Tras la auditoría frontend completa (alcance aprobado por el usuario: todo 🔴+🟠+🔵),
+la reforma se implementó con 3 frentes en paralelo (archivos disjuntos) + integración
+del orquestador. El frente de schedules fue re-implementado directamente por el
+orquestador (su subagente cerró sin editar).
+
+- **Commit `e03a377` (dashboard + streamer)**: `StatusPill` y badge por backup
+  distinguen completo/parcial/**FALLIDO** (los fallidos se conservan como evidencia y
+  son identificables/borrables); `job-streamer` añade `&exportStatus=` (export) y
+  `&jobId=` (import) al redirectUrl (+6 tests); `ImportResultAlert` lee el job con
+  `getJob` y muestra `validationErrors[]`, errores de módulos y la **ruta** de las
+  contraseñas temporales (`.temp-passwords/<jobId>.json`) con aviso de entregar y
+  BORRAR el archivo — nunca renderiza secretos; login con mensajes para
+  `rate-limited`/`expired`/`csrf_invalid`; restore order corregido
+  (auth → databases → storage); métricas del dashboard con counts reales;
+  `modal-shell.tsx` nuevo con a11y completa (role=dialog, aria-modal, focus trap,
+  Escape, foco inicial en Cancelar, devolución de foco).
+- **Commit `019c21c` (paneles + helper compartido)**: `api-error.ts`
+  (`toFriendlyApiError`: 400/401/403/404/409/422/429/5xx en español accionable; el 401
+  redirige una sola vez a `/?error=expired`); fuera los `HTTP ${status}: <body crudo>`;
+  badges "✗ fallido / ⚠ parcial" en el select de import (derivados de `moduleStatus`)
+  con los módulos afectados; fechas locales es-ES con guarda de NaN; labels de módulo en
+  español; fix real: `es.onerror` leía `loading` desde un closure obsoleto (la alerta de
+  conexión perdida nunca se mostraba) → `runningRef` + limpieza del EventSource al
+  desmontar; `role="status"`/`aria-live` en progreso y `role="alert"` en errores.
+- **Commit `8a1ecad` (schedules)**: banner de salud del scheduler (polling 60s a
+  `/api/health`; `registered` ≠ schedules en disco o health caído → aviso visible de que
+  los backups programados pueden no ejecutarse; pill verde "Programador activo" si sano,
+  con guarda anti-carrera en la carga); errores amigables en los 6 puntos de fetch +
+  polling; `window.confirm` → `DeleteScheduleDialog` accesible; `MODULE_LABELS` en
+  español (también en el progreso en vivo); timezone por defecto = la del navegador
+  (initializer lazy, sin mismatch de hidratación); a11y en `schedule-form-dialog` y
+  `backup-warnings`; `LiveProgressReader` reconecta con backoff 1s→16s (máx 5 intentos)
+  en vez de morir al primer parpaso de red; eliminado `progress-bar.tsx` (dead code,
+  157 líneas sin imports).
+
+Quality gate de integración: **265/265 tests** (32 archivos), lint, typecheck y
+`next build` OK. Push a `origin/29-12-2026` (`68446dc..8a1ecad`).
