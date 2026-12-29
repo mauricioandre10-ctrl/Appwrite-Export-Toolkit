@@ -108,3 +108,27 @@ npm run check   # lint + typecheck + test — OBLIGATORIO antes de cada commit (
 ```
 
 Commits atómicos por área (fix-a, fix-b, fix-c, deps, docs). Ningún deploy/producción se toca sin confirmación explícita del usuario.
+
+---
+
+## Estado de implementación (29/12/2026)
+
+- **Ola 1 (código)** ✅ — implementada por 3 subagentes en paralelo (archivos disjuntos) +
+  integración del orquestador. Commits: `828d0df` (fix-a export/backup/CLI), `83bfe9d`
+  (fix-b import/validator), `ea31b1f` (fix-c jobs/schedules/web). Quality gate: **259/259
+  tests**, lint y typecheck OK. Test flaky de `session-store` estabilizado con fake timers.
+- **Ola 2 (dependencias)** ✅ — `zod` 4.6.7, `tar` 8.2.3 (fix de runtime en la route de
+  download: tar 8 devuelve `ReadableStream` web → `Readable.fromWeb`), `vitest` 4.1.12,
+  `next` 16.5.3. Commits: `be97327`, `e1ec4d0`. **`npm audit`: 0 vulnerabilidades** (antes
+  24: 4 críticas, 8 altas). Build y tests OK. Nota: lockfile regenerado con
+  `--legacy-peer-deps` (bug de arborist en npm 10.9.9 con el peer set de vitest 4.1.12;
+  `npm ci` no se ve afectado).
+- **Ola 3 (docs)** ✅ — `FORMATO_BACKUP.md` reescrito con el formato real, `SEGURIDAD.md`
+  sincronizado con el modelo vigente, `README.md`/`DEPLOYMENT.md`/`.env.example`
+  actualizados, dead code final eliminado (`ndjson-writer.ts`).
+- **Diferidos** (justificación en el cuerpo): CSP con nonces (vía `proxy.ts`, iteración
+  dedicada), multi-réplica (el despliegue real es 1 réplica), concurrencia de downloads
+  (optimización de performance, no corrección).
+- **Pendiente de decisión del usuario**: merge/despliegue de esta rama en producción
+  (Dokploy). Al desplegar: las sesiones existentes se invalidarán (re-login) y el formato
+  de `backupId` añade un sufijo de entropía (los backups viejos siguen listables).

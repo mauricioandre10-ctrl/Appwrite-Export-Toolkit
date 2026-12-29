@@ -1,233 +1,160 @@
 # Modelo de Seguridad
 
-## Gestion de sesiones
+> **Actualizado el 29/12/2026** tras la revisión integral (`REVISION-2026-12-29.md`) y las
+> correcciones de la rama `29-12-2026`. Refleja el código real vigente.
 
-La autenticacion usa un token HMAC simple pero efectivo. No hay base de datos de sesiones - el token se deriva de las credenciales.
+## Gestión de sesiones
 
-```typescript
-// src/server/auth/session.ts
-export function createSessionToken(user: string, password: string): string {
-  return createHash("sha256").update(`${user}:${password}`).digest("hex");
-}
-```
-
-El token se guarda en una cookie `httpOnly` + `secure` + `sameSite: lax`:
+El token de sesión es un valor **opaco aleatorio**: `crypto.randomBytes(32)` en base64url
+(43 caracteres). **No se deriva de las credenciales** — conocer la fórmula de antes
+(`SHA-256(user:password)`) no permite computar sesiones.
 
 ```typescript
-cookieStore.set(sessionCookieName, createSessionToken(user, password), {
-  httpOnly: true,
-  sameSite: "lax",
-  secure: isSecure,
-  path: "/",
-  maxAge: 60 * 60 * 8,  // 8 horas
-});
+// src/server/auth/session-store.ts
+const token = randomBytes(32).toString("base64url");
+sessions.set(token, { user, expiresAt: Date.now() + ttlMs, ttlMs });
 ```
 
-**Verificacion**: se compara con `timingSafeEqual` para prevenir timing attacks:
+- **Store en memoria** (Map token → {user, expiresAt}), tope 10.000 con evicción.
+- **Expiración deslizante de 8 h**: cada validación exitosa renueva el TTL.
+- **Revocación real en logout**: `destroySession` elimina la entrada; el token deja de ser
+  válido en cualquier cliente.
+- **Reiniciar el proceso invalida todas las sesiones** (el usuario vuelve a iniciar
+  sesión). Aceptable para el despliegue de una sola réplica (Dokploy); si se escala a
+  varias réplicas, el store debe compartirse (p. ej. Redis) o persistirse.
+- La cookie se emite con `httpOnly`, `sameSite: "lax"`, `secure` en producción (o
+  `COOKIE_SECURE=1`) y `maxAge` 8 h (`page.tsx` loginAction).
+- `isValidSessionToken` compara con `timingSafeEqual` vía el store; el login compara
+  usuario y password con `safeEqual` (SHA-256 de ambos + `timingSafeEqual`).
 
-```typescript
-export function isValidSessionToken(token: string | undefined): boolean {
-  const expectedToken = createSessionToken(config.user, config.password);
-  const tokenBuffer = Buffer.from(token, "utf8");
-  const expectedBuffer = Buffer.from(expectedToken, "utf8");
+## Protección contra fuerza bruta
 
-  if (tokenBuffer.length !== expectedBuffer.length) return false;
-  return timingSafeEqual(tokenBuffer, expectedBuffer);
-}
-```
+- **Login**: 5 intentos fallidos por IP bloquean 15 minutos (`rate-limit.ts`).
+- **La IP se toma de la ÚLTIMA entrada de `X-Forwarded-For`** (el hop que añade el proxy
+  confiable), no de la primera — un cliente no puede spoofear el bucket enviando XFF
+  propio. Con Traefik (Dokploy) se recomienda además:
+  `--providers.docker.forwardedHeaders.trustedIPs=<rango-del-proxy>` para que el proxy
+  sobreescriba/valide XFF en vez de añadirlo.
+- Los mapas de rate limiting tienen **tope (~10k) con evicción** (expiradas primero, luego
+  LRU) — sin crecimiento indefinido de memoria.
+- **Endpoints sensibles** (export, import, schedules POST/PATCH/DELETE, run, download):
+  rate limiting por sesión de 10 requests/minuto.
+- El limiter es in-memory: se reinicia con el proceso. Suficiente para 1 réplica; con
+  varias instancias haría falta un store compartido.
 
-**Comparaciones seguras**: la funcion `safeEqual()` hashea ambos inputs antes de comparar, asi no importa si los strings tienen longitudes diferentes:
+## Protección CSRF
 
-```typescript
-export function safeEqual(input: string, expected: string): boolean {
-  const inputHash = createHash("sha256").update(input).digest();
-  const expectedHash = createHash("sha256").update(expected).digest();
-  return timingSafeEqual(inputHash, expectedHash);
-}
-```
+Enfoque **stateless**: token `timestamp:HMAC-SHA256(sessionToken:timestamp)` firmado con
+`APP_CSRF_SECRET` (**obligatorio, sin fallback débil** — lanza al arrancar sin él).
 
-Se usa en login para comparar usuario y password sin filtrar timing.
+- Expiración: 1 hora.
+- Ligado al token de sesión actual (un token CSRF no sirve para otra sesión).
+- Comparación con `timingSafeEqual` + chequeo de longitud.
+- Transporte: form (`csrf_token`), JSON body o header `x-csrf-token`; el token viaja al
+  cliente en un `<meta name="csrf-token">`.
+- Todos los mutadores (POST/PATCH/DELETE de API y server actions) lo validan. El login no
+  lo requiere (primera submission).
 
-## Proteccion CSRF
+## Path traversal y filesystem
 
-El CSRF usa un enfoque **stateless** - no hay token guardado en servidor. El token se genera a partir del HMAC del session ID + timestamp:
+Defensa en profundidad con `path.resolve` + chequeo de prefijo **con separador**
+(`${root}${path.sep}`) en todos los puntos:
 
-```typescript
-// src/server/auth/csrf.ts
-export function generateCsrfToken(sessionToken: string): string {
-  const timestamp = Date.now().toString();
-  const payload = `${sessionToken}:${timestamp}`;
-  const signature = createHmac("sha256", CSRF_SECRET).update(payload).digest("hex");
-  return `${timestamp}:${signature}`;
-}
-```
+| Superficie | Validación |
+|------------|------------|
+| `backupId` (download/delete/validate/import) | `isSafeBackupId` (regex `^[A-Za-z0-9._-]+$`, rechaza `.`/`..`) + prefijo con separador en `resolveManagedBackupPath` |
+| Rutas del export (`BackupWriter.resolvePath`, `resolveBackupRoot`) | Prefijo con separador + IDs de Appwrite (bucket/file/database/collection) validados con regex antes de interpolarse |
+| `jobId` (routes de jobs) | Regex `^(export\|import)_[A-Za-z0-9_.:-]+$` antes de tocar disco |
+| Blobs del import | Prefijo con separador + `lstat`/`realpath` **rechazan symlinks** + regex en bucket/file IDs + límite de tamaño (`IMPORT_MAX_BLOB_BYTES`, default 100 MB) |
+| `blobPath` del validador | Contenido dentro del root; symlinks en cualquier ruta del backup = error |
 
-**Validacion**:
-1. Separar timestamp y firma del token
-2. Verificar que el timestamp no expiro (1 hora maxima)
-3. Re-computar el HMAC con el session actual
-4. Comparar con `timingSafeEqual`
+## Import: validación previa obligatoria
 
-**Transporte**: el token se envia por 3 canales simultaneamente:
-- `<meta name="csrf-token">` para JavaScript
-- `<input type="hidden" name="csrf_token">` para formularios
-- Header `x-csrf-token` para AJAX/fetch
+`importBackup` ejecuta `validateBackup` **antes** de cualquier llamada a Appwrite y aborta
+con `validationErrors` si el backup no pasa:
 
-```typescript
-// Extraccion del token del request
-export async function getCsrfTokenFromRequest(request: Request): Promise<string | null> {
-  // 1. Buscar en form data
-  // 2. Buscar en JSON body
-  // 3. Buscar en header
-  // Retornar el primero que encuentre
-}
-```
+- Checksums **bidireccionales** disco↔manifest (`checksums: {}` es error).
+- NDJSON inválido = error por archivo (con número de línea).
+- Counts del manifest vs conteo real en disco.
+- `moduleStatus.failed` = error.
 
-## Proteccion contra path traversal
-
-Todos los paths que aceptan IDs de backup validan contra traversal:
-
-```typescript
-// src/server/backup/paths.ts
-const SAFE_BACKUP_ID_REGEX = /^[A-Za-z0-9._-]+$/;
-
-export function isSafeBackupId(value: string): boolean {
-  return SAFE_BACKUP_ID_REGEX.test(value);
-}
-
-export function resolveBackupRoot(outputDir: string, backupId: string): string {
-  if (!isSafeBackupId(backupId)) {
-    throw new Error(`Invalid backup ID: ${backupId}`);
-  }
-  const resolved = path.resolve(outputDir, backupId);
-  if (!resolved.startsWith(path.resolve(outputDir))) {
-    throw new Error(`Path traversal attempt blocked: ${backupId}`);
-  }
-  return resolved;
-}
-```
-
-El `BackupWriter` tambien valida internamente:
-
-```typescript
-resolvePath(relativePath: string): string {
-  const resolved = path.resolve(this.rootDir, relativePath);
-  if (!resolved.startsWith(this.rootDir)) {
-    throw new Error(`Path traversal attempt blocked: ${relativePath}`);
-  }
-  return resolved;
-}
-```
+El directorio del backup se trata como **input no confiable** (quien controla el volumen
+controla el backup): nada de lo leído se usa en rutas, shell ni Appwrite sin validar
+(Zod en estructuras, regex en IDs, contención de paths). Los mappings de IDs y las
+contraseñas temporales del import se guardan **fuera** del directorio del backup.
 
 ## Headers de seguridad
 
-Configurados en `next.config.ts` y aplicados a todas las rutas:
+Configurados en `next.config.ts` y aplicados a todas las rutas (`/(.*)`):
 
-```typescript
-const securityHeaders = [
-  { key: "X-Frame-Options", value: "DENY" },
-  { key: "X-Content-Type-Options", value: "nosniff" },
-  { key: "Referrer-Policy", value: "strict-origin-when-cross-origin" },
-  { key: "Permissions-Policy", value: "camera=(), microphone=(), geolocation=()" },
-  { key: "X-XSS-Protection", value: "1; mode=block" },
-  { key: "Strict-Transport-Security", value: "max-age=63072000; includeSubDomains; preload" },
-  {
-    key: "Content-Security-Policy",
-    value: [
-      "default-src 'self'",
-      "script-src 'self' 'unsafe-inline' 'unsafe-eval'",
-      "style-src 'self' 'unsafe-inline'",
-      "img-src 'self' data: blob:",
-      "font-src 'self'",
-      "connect-src 'self'",
-      "frame-ancestors 'none'",
-      "base-uri 'self'",
-      "form-action 'self'",
-    ].join("; "),
-  },
-];
+```text
+X-Frame-Options: DENY
+X-Content-Type-Options: nosniff
+Referrer-Policy: strict-origin-when-cross-origin
+Permissions-Policy: camera=(), microphone=(), geolocation=()
+X-XSS-Protection: 1; mode=block
+Strict-Transport-Security: max-age=63072000; includeSubDomains; preload
+Cross-Origin-Opener-Policy: same-origin
+Cross-Origin-Resource-Policy: same-origin
+Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline';
+  style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self';
+  connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self';
+  upgrade-insecure-requests
 ```
 
-- `X-Frame-Options: DENY` - previene clickjacking
-- `CSP` - restringe scripts, estilos, conexiones solo al mismo origin
-- `HSTS` - fuerza HTTPS por 2 anos
-- `Permissions-Policy` - deshabilita camara, microfono, geolocalizacion
+> `script-src 'unsafe-inline'` es la excepción conocida (los inline scripts de Next.js).
+> Endurecerlo con nonces requiere `proxy.ts` (en Next 16 la convención de middleware se
+> llama **proxy**) y quedó diferido a una iteración dedicada.
 
-## Sanitizacion de errores
+## Sanitización de errores
 
-Los errores nunca revelan paths del sistema:
+`sanitizeErrorMessage` (page.tsx) reemplaza por un mensaje genérico cualquier error que
+contenga `/`, `\`, `ENOENT` o `EACCES` antes de reflejarlo en la UI; se trunca a 80 chars.
+Las API routes devuelven errores estáticos (p. ej. `"Invalid module"`, `"Backup not
+found"`) sin reflejar input del cliente ni internals.
 
-```typescript
-// src/app/page.tsx
-function sanitizeErrorMessage(error: unknown, fallback: string): string {
-  if (!(error instanceof Error)) return fallback;
+## Redacción de datos sensibles
 
-  const msg = error.message;
-  if (msg.includes("/") || msg.includes("\\") || msg.includes("ENOENT") || msg.includes("EACCES")) {
-    return fallback;
-  }
-  return msg.slice(0, 80).replaceAll(" ", "_");
-}
-```
+- **Logs pino** (global y de config): `redact` con `remove: true` sobre
+  `APPWRITE_API_KEY` y `APPWRITE_TARGET_API_KEY` (raíz y un nivel de anidamiento).
+- **Export de auth**: `omitSensitiveFields` redacta password/hash/credentials/token/secret/
+  apiKey/privateKey/certificate/etc. con match case-insensitive y normalizado (`api_key` ≡
+  `apiKey` ≡ `API-KEY`).
+- **Warnings del manifest**: los fallos de descarga se truncan a 50 + contador agregado; no
+  se persiste el body crudo de errores HTTP.
 
-Si un error contiene `/`, `\`, `ENOENT` o `EACCES`, se reemplaza por un mensaje generico. Esto previene que un atacante obtenga informacion sobre la estructura de directorios.
+## Comparaciones timing-safe
 
-## Redaccion de datos sensibles en logs
-
-El logger Pino esta configurado para redactar automaticamente API keys:
-
-```typescript
-// src/server/utils/logger.ts
-export const logger = pino({
-  level: process.env.LOG_LEVEL ?? "info",
-  redact: {
-    paths: [
-      "APPWRITE_API_KEY",
-      "APPWRITE_TARGET_API_KEY",
-      "*.APPWRITE_API_KEY",
-      "*.APPWRITE_TARGET_API_KEY",
-    ],
-    remove: true,
-  },
-});
-```
-
-`remove: true` elimina el campo del log completamente (no lo reemplaza con `[REDACTED]`).
-
-## Timing-safe comparisons en todo el proyecto
-
-Toda comparacion de secrets usa `timingSafeEqual`:
-
-| Uso | Archivo | Metodo |
+| Uso | Archivo | Método |
 |-----|---------|--------|
-| Login | `page.tsx` | `safeEqual(user, expected)` |
-| Session token | `session.ts` | `timingSafeEqual(tokenBuffer, expectedBuffer)` |
-| CSRF token | `csrf.ts` | `timingSafeEqual(tokenBuffer, expectedBuffer)` |
+| Login (usuario/password) | `page.tsx` | `safeEqual` (SHA-256 + `timingSafeEqual`) |
+| Token de sesión | `session.ts` / `session-store.ts` | existencia + expiración en store; comparación timing-safe |
+| Token CSRF | `csrf.ts` | `timingSafeEqual` + chequeo de longitud |
+| Liberación de lock de schedules | `lock.ts` | `timingSafeEqual` del token del lock |
 
-Nunca se usa `===` o `==` para comparar credenciales.
+Nunca se usa `===`/`==` para comparar secretos.
 
 ## Variables sensibles
 
-Las siguientes variables **nunca** deben commitearse al repo:
+Nunca deben commitearse: `APPWRITE_API_KEY`, `APPWRITE_TARGET_API_KEY`,
+`APP_LOGIN_PASSWORD`, `APP_CSRF_SECRET`. El `.env` está en `.gitignore` (`.env*`, salvo
+`.env.example` con placeholders). Verificado el 29/12/2026: cero secretos en el historial
+de git.
 
-- `APPWRITE_API_KEY`
-- `APPWRITE_TARGET_API_KEY`
-- `APP_LOGIN_PASSWORD`
-- `APP_CSRF_SECRET`
+## Dependencias
 
-El `.env` esta en `.gitignore`. Usa `.env.example` como template.
+Política: `npm audit` contra el lockfile commiteado antes de cada release; **nunca**
+`npm audit fix --force` (puede cruzar rangos declarados). Estado del 29/12/2026 tras la
+ola de dependencias: **0 vulnerabilidades** (next 16.5.3, zod 4.6.7, tar 8.2.3,
+vitest 4.1.12).
 
-## Import seguro: no al mismo proyecto
+## Despliegue
 
-`loadTargetConfig()` verifica que las credenciales target sean diferentes a las source:
-
-```typescript
-if (!config.APPWRITE_TARGET_ENDPOINT || !config.APPWRITE_TARGET_PROJECT_ID || !config.APPWRITE_TARGET_API_KEY) {
-  throw new Error(
-    "Variables APPWRITE_TARGET_ENDPOINT, APPWRITE_TARGET_PROJECT_ID y APPWRITE_TARGET_API_KEY son obligatorias para importar. " +
-    "No se permite importar al proyecto origen por seguridad."
-  );
-}
-```
-
-Esto previene que accidentalmente se sobreescriba el proyecto origen con sus propios datos.
+- El volumen `/data` debe tratarse como sensible: contiene exports con datos de usuarios,
+  documentos y archivos, además de `id-mappings/` y `.temp-passwords/` (pequeños y
+  sensibles — borrar las contraseñas temporales tras entregarlas).
+- En `NODE_ENV=production` no hay fallback silencioso a `os.tmpdir()` para jobs/schedules:
+  un directorio no utilizable lanza error claro en vez de degradar en silencio.
+- `GET /api/health` (único endpoint público) expone `{ ok, timestamp, scheduler: { registered, total } }`
+  — útil para monitorizar que el programador de backups vive.
+- Apagado ordenado: SIGTERM/SIGINT drenan los ticks en vuelo (tope 30 s) antes de exit.

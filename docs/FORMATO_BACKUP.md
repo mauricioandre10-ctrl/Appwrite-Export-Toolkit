@@ -1,141 +1,171 @@
 # Formato de Backup
 
-Esta documentación describe la estructura de archivos que genera el toolkit cuando exportás datos de Appwrite.
+> **Actualizado el 29/12/2026** tras la revisión integral (`REVISION-2026-12-29.md`).
+> Esta versión describe el formato **real** generado por el toolkit y consumido por su
+> importador y validador. La versión anterior de este documento describía una estructura
+> que nunca existió en el código.
 
 ## Estructura de directorios
 
-```
-backup-YYYY-MM-DDTHH-MM-SSZ/
-+-- manifest.json
-+-- checksums.sha256
-+-- export.log
+```text
+<BACKUP_OUTPUT_DIR>/<backupId>/
++-- manifest.json              # descriptor principal (incluye TODOS los checksums)
++-- project.json               # metadatos del origen (endpoint, projectId, backupId, versión)
++-- logs/
+|   +-- export.log             # log JSONL del export (cubierto por checksums)
 +-- auth/
-|   +-- users.ndjson
-|   +-- teams.ndjson
-|   +-- memberships.ndjson
+|   +-- users.ndjson           # un usuario por línea (passwords/hashes redactados)
+|   +-- teams.ndjson           # un team por línea
+|   +-- memberships.ndjson     # {teamId, ...membresía} por línea
+|   +-- targets.ndjson         # push targets ({userId, ...}); NO se importan (datos de dispositivo)
+|   +-- meta.json              # contadores y warnings del módulo
 +-- databases/
-|   +-- databases.json
-|   +-- collections/
-|   |   +-- db_default.json
-|   |   +-- db_xxxxx.json
-|   +-- documents/
-|       +-- col_xxxxx.ndjson
-|       +-- col_yyyyy.ndjson
+|   +-- schema.json            # databases + colecciones + atributos + índices
+|   +-- meta.json
+|   +-- db_<databaseId>/
+|       +-- collection_<collectionId>.ndjson   # un documento por línea
 +-- storage/
-|   +-- buckets.json
-|   +-- files.json
-|   +-- blobs/
-|       +-- bucket_xxx/
-|           +-- file_id
-+-- functions/
-|   +-- function_xxx/
-|       +-- meta.json
-|       +-- code/
-|       |   +-- (archivos del bundle)
-|       +-- variables.json
-+-- messaging/
-    +-- providers.json
-    +-- topics.ndjson
+    +-- buckets.json           # metadata de buckets
+    +-- meta.json              # contadores (buckets, files, downloadedFiles, failedDownloads) y warnings
+    +-- bucket_<bucketId>/
+        +-- files.ndjson       # un archivo por línea (incluye blobPath, blobSha256, blobBytes, downloadError)
+        +-- blobs/
+            +-- <fileId><ext>  # ext derivada del MIME type (.png, .jpg, .webp, …)
 ```
+
+### Identificador de backup (`backupId`)
+
+Formato: `{timestamp ISO 8601 con ":" reemplazadas por "-"}_{modulo}_{projectId}_{entropía}`
+
+```text
+2026-12-29T00-55-15Z_all_<projectId>_3f9a1b2c
+```
+
+La sufijo de entropía (contador base36 de 2 caracteres + 4 hex aleatorios) evita colisiones
+entre exports concurrentes (mismo segundo, mismo proyecto y módulo). Los IDs viejos (sin
+sufijo) siguen siendo válidos y listables: el catálogo no parsea el ID, solo lo usa como
+nombre de directorio validado (`^[A-Za-z0-9._-]+$`, rechazando `.` y `..`).
 
 ## manifest.json
 
-El manifest es el archivo principal que describe qué contiene el backup.
-
-```json
-{
-  "version": "1.0",
-  "exportedAt": "2026-01-15T10:30:00.000Z",
-  "projectId": "65f1a2b3c4d5e6f7a8b9c0d1",
-  "modules": ["auth", "databases", "storage"],
-  "restoreOrder": ["auth", "databases", "storage"],
-  "counts": {
-    "users": 150,
-    "teams": 12,
-    "databases": 5,
-    "collections": 23,
-    "documents": 4500,
-    "buckets": 3,
-    "files": 280,
-    "functions": 8
-  },
-  "checksums": {
-    "auth/users.ndjson": "a1b2c3d4...",
-    "databases/databases.json": "e5f6g7h8...",
-    "...": "..."
-  },
-  "moduleStatus": {
-    "auth": "complete",
-    "databases": "partial",
-    "storage": "complete"
-  },
-  "warnings": []
-}
-```
-
-### Campos del manifest
+Campos reales (ver `src/server/types/backup.ts`):
 
 | Campo | Tipo | Descripción |
 |-------|------|-------------|
-| `version` | string | Versión del formato (actualmente "1.0") |
-| `exportedAt` | string (ISO 8601) | Fecha y hora de la exportación |
-| `projectId` | string | ID del proyecto Appwrite de origen |
-| `modules` | string[] | Módulos que fueron exportados |
-| `restoreOrder` | string[] | Orden en que se deben restaurar los módulos |
-| `counts` | object | Cantidad de recursos exportados por tipo |
-| `checksums` | object | SHA256 de cada archivo del backup |
-| `moduleStatus` | object | Estado de cada módulo ("complete", "partial", "failed") |
-| `warnings` | string[] | Advertencias durante la exportación |
+| `formatVersion` | string | Versión del formato (`"1.0.0"`, de `BACKUP_FORMAT_VERSION`) |
+| `exportedAt` | string ISO 8601 | Inicio del export |
+| `finishedAt` | string ISO 8601 | Sellado justo antes de persistir (la retención ordena por `finishedAt ?? exportedAt`) |
+| `endpoint` | string | Endpoint Appwrite de origen |
+| `projectId` | string | ID del proyecto exportado |
+| `appwriteVersion` | string (opcional) | Versión detectada del servidor |
+| `modules` | string[] | `"project"` + módulos exportados |
+| `restoreOrder` | string[] | Los módulos exportados realmente (no hardcodeado) |
+| `counts` | object | Recursos exportados por tipo (users, databases, collections, documents, buckets, files, …) |
+| `warnings` | string[] | Advertencias; los fallos de descarga de storage se truncan a 50 + contador agregado |
+| `checksums` | object | SHA-256 de **todos** los archivos del backup **excepto** `manifest.json` |
+| `moduleStatus` | object | `complete` \| `partial` \| `failed` por módulo |
+
+> **No existe** un archivo `checksums.sha256` suelto: los checksums viven dentro de
+> `manifest.json`. El export calcula checksums de todo el disco (blobs incluidos) **antes**
+> de escribir el manifest, y el manifest se excluye a sí mismo.
+
+### Estado global del export
+
+El resumen devuelto por `exportBackup` (y mostrado por el CLI) incluye
+`status: "complete" | "partial" | "failed"`:
+
+- `failed`: algún módulo falló → el CLI sale con código 1, el job se marca con error y el
+  schedule registra el run como fallido.
+- `partial`: algún módulo terminó con fallos parciales (p. ej. downloads de storage).
+- `complete`: todo OK.
+
+Un backup con módulos `failed` **no se poda automáticamente** por la retención (no cuenta
+hacia el límite y se conserva como evidencia); se elimina manualmente con
+`npm run cli -- delete <backupId> --confirm` o desde la UI.
 
 ## Formatos de archivo
 
-### JSON normal
-
-Se usa para archivos pequeños o que necesitan ser leídos completos:
-- `databases.json` — Lista de databases
-- `buckets.json` — Lista de buckets
-- `files.json` — Metadata de archivos de storage
-- `meta.json` — Metadata de functions
-- `variables.json` — Variables de environment de functions
-- `providers.json` — Providers de messaging
-- `manifest.json` — Ya explicado arriba
-
 ### NDJSON (Newline Delimited JSON)
 
-Se usa para archivos grandes donde conviene leer por partes:
-- `users.ndjson` — Un usuario por línea
-- `teams.ndjson` — Un team por línea
-- `memberships.ndjson` — Una membership por línea
-- `col_xxx.ndjson` — Documentos de una colección, uno por línea
-- `topics.ndjson` — Topics de messaging, uno por línea
+Un JSON válido por línea. Usado para volumes grandes (usuarios, documentos, archivos):
 
-Cada línea es un JSON válido independiente. Ejemplo de `users.ndjson`:
-
-```
-{"$id":"user1","name":"John","email":"john@example.com","status":"confirmed","$createdAt":"2024-01-01T00:00:00.000Z"}
-{"$id":"user2","name":"Jane","email":"jane@example.com","status":"confirmed","$createdAt":"2024-01-02T00:00:00.000Z"}
+```text
+{"$id":"user1","name":"Ana","email":"ana@ejemplo.com","status":"confirmed", …}
+{"$id":"user2","name":"Luis","email":"luis@ejemplo.com","status":"enabled", …}
 ```
 
-## checksums.sha256
+En `storage/*/files.ndjson` cada línea añade campos del export: `blobPath`
+(ruta relativa del blob dentro del backup), `blobSha256`, `blobBytes` y `downloadError`
+(`null` si la descarga fue correcta).
 
-Archivo con el formato estándar de sha256sum:
+### JSON
 
+- `manifest.json`, `project.json`, `buckets.json`, `schema.json`, `meta.json` — archivos
+  pequeños leídos completos.
+- Escrituras atómicas (`*.tmp` + `rename`) para `manifest.json` y jobs.
+
+### meta.json (por módulo)
+
+```json
+{
+  "exportedAt": "2026-12-29T00:55:43.279Z",
+  "counts": { "buckets": 3, "files": 1357, "downloadedFiles": 1357, "failedDownloads": 0 },
+  "warnings": ["…"]
+}
 ```
-a1b2c3d4e5f6...  auth/users.ndjson
-e5f6g7h8i9j0...  databases/databases.json
-k1l2m3n4o5p6...  databases/documents/col_xxx.ndjson
-```
 
-Se genera con `sha256File()` de `checksum-service.ts` y se valida durante la importación.
+## Qué NO vive dentro del backup
 
-## export.log
+Desde las correcciones del 29/12/2026, el directorio del backup es **inmutable** tras el
+export:
 
-Log detallado de la exportación. Cada línea es un objeto JSON con timestamp, nivel y mensaje. Se usa para debugging cuando algo falla durante la export.
+- **Mappings de IDs de importación**: ya NO se escribe `import-id-mappings.json` dentro del
+  backup. Vive en `<BACKUP_OUTPUT_DIR>/id-mappings/<sha256(endpoint+projectId destino)>.json`
+  (fuera del backup, keyeado por destino, validado con Zod al cargar).
+  ⚠️ Backups antiguos que aún contengan `import-id-mappings.json** fallarán la validación
+  pre-import (`checksum.missing_entry`): borra ese archivo del backup o usa la opción
+  explícita `skipValidation` del orquestador de import.
+- **Contraseñas temporales de restore**: se generan aleatorias (~190 bits) y se guardan
+  **una sola vez** en `<BACKUP_OUTPUT_DIR>/.temp-passwords/<importJobId>.json` (permisos
+  `0600`). Entrégalas al operador y bórralas; nunca se derivan de IDs públicos.
+- **Módulos `functions/` y `messaging/`**: no se exportan ni se importan (código muerto
+  eliminado el 29/12/2026 por decisión del proyecto: solo se respaldan auth, databases y
+  storage).
+
+## Validación e integridad
+
+`validateBackup` (CLI: `npm run cli -- validate <ruta>`) comprueba:
+
+- Checksums **bidireccionales**: todo archivo del disco debe estar en `manifest.checksums`
+  y viceversa (`checksums: {}` es error, no OK).
+- NDJSON: líneas inválidas = error por archivo (con número de línea).
+- `blobPath` contenido dentro del root (con separador) + regex en IDs de
+  database/collection/bucket/file.
+- Symlinks en cualquier ruta del backup = error.
+- Counts del manifest vs conteo real en disco (counts ausentes = warning fuerte).
+- `moduleStatus.failed` = error; `partial` = warning.
+
+El **import siempre valida antes de restaurar** (aborta con `validationErrors` y cero
+llamadas a Appwrite si el backup no pasa).
+
+## Retención
+
+`pruneRetainedBackups` (al finalizar cada export):
+
+- Conserva las N copias más recientes (`BACKUP_MAX_RETENTION`, default 5; `0` desactiva),
+  ordenadas por `finishedAt ?? exportedAt`.
+- **Nunca borra el backup actual** (`keep`).
+- **No cuenta** backups con módulos `failed` ni sin manifest válido hacia el límite.
+- Barré directorios huérfanos (sin manifest, p. ej. exports muertos a mitad) con
+  mtime > 24 h.
+- Los fallos de borrado no abortan el export.
 
 ## Protección contra path traversal
 
-Los nombres de backup se validan para prevenir ataques de path traversal. Solo se permiten caracteres alfanuméricos, guiones, guiones bajos y puntos. Se rechazan nombres con `..`, `/` o `\`.
-
-La validación está en `src/server/backup/paths.ts`:
-- `resolveBackupRoot()` — Valida que el directorio raíz sea seguro
-- `isSafeBackupId()` — Valida que el ID del backup no tenga caracteres peligrosos
+- `backupId` validado con `isSafeBackupId` (regex estricta, rechaza `.`/`..`) +
+  `path.resolve` + chequeo de prefijo **con separador** (`${root}${path.sep}`) en
+  `resolveBackupRoot`, `BackupWriter.resolvePath` y `resolveManagedBackupPath`.
+- IDs de Appwrite (bucket/file/database/collection) validados con regex antes de
+  interpolarse en rutas (export e import).
+- Import: `realpath`/`lstat` rechazan symlinks; `blobPath` contenido; límite de tamaño por
+  blob (`IMPORT_MAX_BLOB_BYTES`, default 100 MB).

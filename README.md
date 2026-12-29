@@ -185,7 +185,8 @@ Plataformas compatibles: EasyPanel, Dokploy, cualquier plataforma que soporte Do
 
 | Variable | Valor por defecto | Descripción |
 |----------|-------------------|-------------|
-| `BACKUP_MAX_RETENTION` | `5` | Máximo de copias de backup a conservar. Al completar un export, si se supera el límite se elimina automáticamente la copia más antigua. `0` desactiva la retención |
+| `BACKUP_MAX_RETENTION` | `5` | Máximo de copias de backup a conservar. Al completar un export, si se supera el límite se elimina automáticamente la copia más antigua. `0` desactiva la retención. Los backups con módulos fallidos NO cuentan hacia el límite ni se borran automáticamente (se conservan como evidencia); el backup actual nunca se poda; los directorios huérfanos (sin manifest) con más de 24 h se limpian |
+| `IMPORT_MAX_BLOB_BYTES` | `104857600` | Límite de tamaño por blob al restaurar (100 MB). Blobs mayores se registran como error en vez de cargarse en memoria |
 
 ### Opcionales (Proyecto destino para importar)
 
@@ -233,9 +234,9 @@ appwrite-export-toolkit/
 |   |   +-- page.tsx                # Login + dashboard (SPA)
 |   |   +-- layout.tsx              # Layout raiz
 |   |   +-- api/
-|   |       +-- export/route.ts     # POST (SSE) + GET jobs
-|   |       +-- import/route.ts     # POST (SSE) + GET jobs
-|   |       +-- backups/            # GET list, POST download
+|   |       +-- export/route.ts     # POST crea y ejecuta el job
+|   |       +-- import/route.ts     # POST crea y ejecuta el job
+|   |       +-- backups/            # POST download (.tar.gz)
 |   |       +-- schedules/          # CRUD + POST run
 |   |       +-- jobs/               # GET status + GET stream (SSE)
 |   |       +-- health/route.ts     # GET health check
@@ -313,18 +314,18 @@ La documentación detallada se encuentra en el directorio [`docs/`](https://gith
 
 | Método | Ruta | Descripción |
 |--------|------|-------------|
-| `POST` | `/api/export` | Exportar módulos del proyecto (SSE) |
-| `POST` | `/api/import` | Importar un backup a un proyecto (SSE) |
-| `GET` | `/api/backups/[backupId]/download` | Descargar un backup como `.tar.gz` |
+| `POST` | `/api/export` | Crea y ejecuta un job de export (devuelve `jobId`) |
+| `POST` | `/api/import` | Crea y ejecuta un job de import (devuelve `jobId`) |
+| `POST` | `/api/backups/[backupId]/download` | Descargar un backup como `.tar.gz` |
 | `GET` | `/api/schedules` | Listar todos los schedules configurados |
 | `POST` | `/api/schedules` | Crear un nuevo schedule |
 | `GET` | `/api/schedules/[id]` | Obtener detalles de un schedule |
-| `PUT` | `/api/schedules/[id]` | Actualizar un schedule |
+| `PATCH` | `/api/schedules/[id]` | Actualizar un schedule |
 | `DELETE` | `/api/schedules/[id]` | Eliminar un schedule |
 | `POST` | `/api/schedules/[id]/run` | Ejecutar un schedule manualmente |
 | `GET` | `/api/jobs/[jobId]` | Consultar estado de un job |
-| `GET` | `/api/jobs/[jobId]/stream` | Stream SSE de progreso de un job |
-| `GET` | `/api/health` | Health check del servidor |
+| `GET` | `/api/jobs/[jobId]/stream` | Stream SSE de progreso de un job (solo observa; la ejecución la dispara el POST) |
+| `GET` | `/api/health` | Health check del servidor (incluye estado del scheduler) |
 
 ## Licencia
 
