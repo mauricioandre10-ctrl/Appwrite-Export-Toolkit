@@ -6,7 +6,7 @@ import {
   type BackupExportSummary,
   type ExportSelection,
 } from "../exporters/export-orchestrator";
-import { completeJob, createJob, createJobId, updateJob } from "../import/progress-store";
+import { cleanupOldJobs, completeJob, createJob, createJobId, updateJob } from "../import/progress-store";
 import { logger } from "../utils/logger";
 import { clearCurrentJob, setCurrentJob } from "./running-jobs";
 import { appendRun, getSchedule } from "./storage";
@@ -43,6 +43,20 @@ export type RunOptions = {
 
 function resolveConfig(target: Schedule["target"]): ReturnType<typeof loadAppwriteConfig> {
   return target === "target" ? loadTargetConfig() : loadAppwriteConfig();
+}
+
+/**
+ * Lee el estado global del export del summary (contrato FIX-A, C1a:
+ * `status: "complete" | "partial" | "failed"`).
+ *
+ * Narrowing defensivo: el campo puede no existir todavía en el tipo
+ * `BackupExportSummary` de esta rama, así que se accede desde `unknown`
+ * para que el typecheck funcione con o sin el campo (C1-consumidor).
+ */
+function readExportStatus(summary: unknown): "complete" | "partial" | "failed" | undefined {
+  if (typeof summary !== "object" || summary === null) return undefined;
+  const status = (summary as { status?: unknown }).status;
+  return status === "complete" || status === "partial" || status === "failed" ? status : undefined;
 }
 
 /**
@@ -172,6 +186,38 @@ export async function runScheduledExport(
     });
 
     const finishedAt = new Date();
+
+    // C1-consumidor: si algún módulo falló, el export NO es un éxito
+    // (contrato FIX-A: summary.status === "failed"). El job y el run se
+    // marcan failed; el summary se conserva para diagnóstico.
+    if (readExportStatus(summary) === "failed") {
+      const errorMessage = "Export failed: one or more modules failed";
+      await completeJob(jobId, summary, errorMessage);
+
+      const failedRun = buildFinalRun(startedAt, finishedAt, trigger, "failed", jobId, errorMessage);
+      appendRun(effective.id, failedRun);
+
+      logger.error(
+        {
+          id: effective.id,
+          name: effective.name,
+          jobId,
+          trigger,
+          warnings: summary.warnings.length,
+          durationMs: failedRun.durationMs,
+        },
+        "Schedule run finished with failed modules",
+      );
+
+      return {
+        success: false,
+        jobId,
+        trigger,
+        errorMessage,
+        summary,
+      };
+    }
+
     await completeJob(jobId, summary);
 
     const finalRun = buildFinalRun(startedAt, finishedAt, trigger, "success", jobId);
@@ -210,5 +256,9 @@ export async function runScheduledExport(
     };
   } finally {
     clearCurrentJob(effective.id);
+    // A18: acotar el crecimiento de .jobs/ al final de cada run.
+    void cleanupOldJobs().catch((err: unknown) => {
+      logger.warn({ err: err instanceof Error ? err.message : String(err) }, "cleanupOldJobs failed");
+    });
   }
 }

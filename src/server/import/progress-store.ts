@@ -1,43 +1,68 @@
 import fs from "node:fs/promises";
-import { mkdirSync, accessSync } from "node:fs";
+import { mkdirSync, accessSync, constants } from "node:fs";
 import path from "node:path";
 import os from "node:os";
+import { randomBytes } from "node:crypto";
+import { z } from "zod";
 
 const jobLocks = new Map<string, Promise<void>>();
+
+/**
+ * Patrón válido de jobId. Se valida ANTES de interpolarlo en una ruta de
+ * disco para evitar path traversal (ver A3): un jobId de la URL como
+ * `../../etc/passwd` o `export_../../x` nunca llega a `path.join`.
+ */
+const JOB_ID_REGEX = /^(export|import)_[A-Za-z0-9_.:-]+$/;
+
+/**
+ * Indica si un jobId tiene el formato válido (`export_…` / `import_…` con
+ * caracteres seguros para nombres de archivo).
+ *
+ * @param jobId - Identificador a validar.
+ * @returns true si el jobId es seguro para usarse como nombre de archivo.
+ */
+export function isValidJobId(jobId: string): boolean {
+  return JOB_ID_REGEX.test(jobId);
+}
 
 /**
  * Serializa ejecuciones concurrentes para un mismo jobId usando un patrón
  * de cadena de promesas. Cada llamada se encola al final de la anterior,
  * garantizando que solo una operación modifica el job a la vez.
  *
- * El .then(fn, fn) ejecuta fn tanto si la promesa previa resolvió como si falló,
- * así que nunca se pierde una operación por un error previo. El cleanup del
- * finally solo borra la cadena del mapa si esta instancia es la última en
- * encolarse (evita borrar la cadena de otra operación concurrente).
+ * El .then(fn, fn) ejecuta fn tanto si la promesa previa resolvió como si
+ * falló, así que nunca se pierde una operación por un error previo. La
+ * entrada del mapa es una promesa "limpia" (chainEntry) que nunca rechaza;
+ * el cleanup del finally solo la borra si esta instancia sigue siendo la
+ * última encolada (comparación por identidad — ver M1).
  *
  * @param jobId - Identificador del job sobre el que se aplica el lock.
  * @param fn - Función asíncrona que se ejecuta serializada dentro del lock.
  * @returns La resolución de fn.
  */
 async function withJobLock<T>(jobId: string, fn: () => Promise<T>): Promise<T> {
-  // Patrón de cadena de promesas para serializar operaciones por job.
-  // Cada llamada engancha su ejecución al final de la anterior (prev.then(fn, fn)).
-  // El .then(fn, fn) ejecuta fn tanto si la anterior resolvió como si falló,
-  // así que nunca se pierde una operación por un error previo.
-  // La clave del mapa apunta a una versión "limpia" (sin valor) de la promesa,
-  // para que el cleanup del finally no dependa del resultado de fn.
   const prev = jobLocks.get(jobId) ?? Promise.resolve();
   const next = prev.then(fn, fn);
-  jobLocks.set(jobId, next.then(() => {}));
+  // chainEntry nunca rechaza: mantiene la cadena viva aunque fn falle.
+  const chainEntry = next.then(
+    () => {},
+    () => {},
+  );
+  jobLocks.set(jobId, chainEntry);
   try {
     return await next;
   } finally {
-    // Solo borramos la cadena si somos los últimos en encolarse;
-    // si alguien más se encoló mientras tanto, su referencia sigue en el mapa.
-    if (jobLocks.get(jobId) === next.then(() => {})) {
+    // Solo borramos la cadena si somos los últimos en encolarse (misma
+    // referencia por identidad); si alguien más se encoló, su entrada sigue.
+    if (jobLocks.get(jobId) === chainEntry) {
       jobLocks.delete(jobId);
     }
   }
+}
+
+/** Test hook: número de locks pendientes en el mapa (debe volver a 0). */
+export function _jobLockCount(): number {
+  return jobLocks.size;
 }
 
 /**
@@ -45,6 +70,21 @@ async function withJobLock<T>(jobId: string, fn: () => Promise<T>): Promise<T> {
  * Puede estar pendiente, en ejecución, completado o con error.
  */
 export type JobStatus = "pending" | "running" | "completed" | "failed";
+
+/** Esquema Zod de la forma esperada de un JobProgress persistido (ver M17). */
+export const jobProgressSchema = z.object({
+  jobId: z.string().min(1),
+  type: z.enum(["import", "export"]),
+  status: z.enum(["pending", "running", "completed", "failed"]),
+  percent: z.number(),
+  phase: z.string(),
+  module: z.string(),
+  detail: z.string(),
+  startedAt: z.string(),
+  finishedAt: z.string(),
+  result: z.unknown().optional(),
+  error: z.string().optional(),
+});
 
 /**
  * Información completa del progreso de un job. Se persiste como archivo JSON
@@ -69,21 +109,29 @@ function resolveJobsDir(): string {
     process.env.BACKUP_OUTPUT_DIR,
     "/data",
     path.resolve(process.cwd(), ".data"),
-    os.tmpdir(),
   ].filter((value): value is string => typeof value === "string" && value.length > 0);
 
   for (const candidate of candidates) {
     const resolved = path.resolve(candidate, ".jobs");
     try {
       mkdirSync(resolved, { recursive: true });
-      accessSync(resolved);
+      accessSync(resolved, constants.W_OK);
       return resolved;
     } catch {
       // try next candidate
     }
   }
 
-  return path.join(os.tmpdir(), ".jobs");
+  // M11: en producción nunca se hace fallback silencioso a tmpdir.
+  if (process.env.NODE_ENV === "production") {
+    throw new Error(
+      "No writable jobs directory. Set BACKUP_OUTPUT_DIR to a writable path (e.g. /data).",
+    );
+  }
+
+  const fallback = path.join(os.tmpdir(), ".jobs");
+  mkdirSync(fallback, { recursive: true });
+  return fallback;
 }
 
 let cachedJobsDir: string | null = null;
@@ -99,22 +147,29 @@ async function getJobsDir(): Promise<string> {
 let jobCounter = 0;
 
 async function jobFilePath(jobId: string): Promise<string> {
+  // A3: validar antes de tocar disco.
+  if (!isValidJobId(jobId)) {
+    throw new Error("Invalid jobId format");
+  }
   const dir = await getJobsDir();
   return path.join(dir, `${jobId}.json`);
 }
 
 async function writeJob(job: JobProgress): Promise<void> {
   const filePath = await jobFilePath(job.jobId);
-  await fs.writeFile(filePath, JSON.stringify(job, null, 2), "utf-8");
+  // M2b: escritura atómica tmp + rename (lecturas nunca ven estado parcial).
+  const tmpPath = `${filePath}.tmp`;
+  await fs.writeFile(tmpPath, JSON.stringify(job, null, 2), "utf-8");
+  await fs.rename(tmpPath, filePath);
 }
 
 /**
- * Genera un ID único para un job. El formato es "{type}_{sanitizedTimestamp}_{counter}",
- * donde el timestamp ISO sanitiza ":" por "-" y elimina los milisegundos finales (por
- * ejemplo: `export_2026-06-01T12-00-00Z_1`). El contador es incremental a nivel de
- * módulo y se incrementa en cada llamada, por lo que nunca produce duplicados dentro
- * de la misma ejecución del proceso. Se asegura de que el directorio de jobs exista
- * antes de generar el ID.
+ * Genera un ID único para un job. El formato es
+ * `{type}_{timestamp}_{counter}_{entropy}` (por ejemplo
+ * `export_2026-06-01T12-00-00Z_1_a1b2c3d4`). El timestamp ISO sanitiza ":"
+ * por "-" y elimina los milisegundos; el contador incrementa por proceso y
+ * la entropía aleatoria evita colisiones entre procesos/restarts (ver M3).
+ * Se asegura de que el directorio de jobs exista antes de generar el ID.
  *
  * @param type - Tipo de operación: "import" o "export".
  * @returns Una cadena con el ID en el formato descrito.
@@ -123,7 +178,8 @@ export async function createJobId(type: "import" | "export"): Promise<string> {
   await getJobsDir();
   jobCounter += 1;
   const ts = new Date().toISOString().replaceAll(":", "-").replace(/\.\d{3}Z$/, "Z");
-  return `${type}_${ts}_${jobCounter}`;
+  const entropy = randomBytes(4).toString("hex");
+  return `${type}_${ts}_${jobCounter}_${entropy}`;
 }
 
 /**
@@ -137,6 +193,7 @@ export async function createJobId(type: "import" | "export"): Promise<string> {
  *
  * @param jobId - Identificador único del job (generado previamente con createJobId).
  * @param type - Tipo de operación: "import" o "export".
+ * @throws Error si el jobId no pasa la validación de formato (A3).
  * @returns El objeto JobProgress creado con los valores por defecto.
  */
 export async function createJob(jobId: string, type: "import" | "export"): Promise<JobProgress> {
@@ -211,7 +268,8 @@ export async function completeJob(jobId: string, result?: unknown, error?: strin
 
 /**
  * Lee y devuelve el estado de un job desde su archivo JSON persistido.
- * Si el archivo no existe o no es válido, devuelve undefined.
+ * La lectura se valida contra `jobProgressSchema`: si el archivo no existe,
+ * el JSON es inválido o la forma no coincide, devuelve undefined (ver M17).
  *
  * @param jobId - Identificador del job a consultar.
  * @returns El objeto JobProgress o undefined si no se encuentra.
@@ -220,7 +278,11 @@ export async function getJob(jobId: string): Promise<JobProgress | undefined> {
   try {
     const filePath = await jobFilePath(jobId);
     const data = await fs.readFile(filePath, "utf-8");
-    return JSON.parse(data) as JobProgress;
+    const parsed = jobProgressSchema.safeParse(JSON.parse(data));
+    if (!parsed.success) {
+      return undefined;
+    }
+    return parsed.data as JobProgress;
   } catch {
     return undefined;
   }
@@ -228,15 +290,21 @@ export async function getJob(jobId: string): Promise<JobProgress | undefined> {
 
 /**
  * Elimina archivos de jobs cuya fecha de finalización (o inicio) sea anterior
- * al límite de edad especificado. Útil para limpiar jobs obsoletos del directorio.
+ * al límite de edad especificado. Útil para limpiar jobs obsoletos del
+ * directorio; se llama al final de ticks/runs para acotar el crecimiento
+ * de `.jobs/` (ver A18).
  *
- * Para cada archivo JSON en el directorio de jobs, se parsea el contenido y se
- * determina la fecha de referencia: se usa `finishedAt` si el job tiene fecha de
- * finalización (trabajos completados o fallidos), o `startedAt` si el job nunca
- * terminó (trabajos pendientes o en ejecución). Si la diferencia entre "ahora" y
- * esa fecha supera `maxAgeMs`, el archivo se elimina.
+ * Para cada archivo JSON en el directorio de jobs, se parsea el contenido
+ * (validado con `jobProgressSchema`) y se determina la fecha de referencia:
+ * se usa `finishedAt` si el job tiene fecha de finalización (trabajos
+ * completados o fallidos), o `startedAt` si el job nunca terminó (trabajos
+ * pendientes o en ejecución). Si la diferencia entre "ahora" y esa fecha
+ * supera `maxAgeMs`, el archivo se elimina.
  *
- * Los archivos que no se pueden parsear como JSON válido se ignoran silenciosamente.
+ * NUNCA se borran jobs en estado "running" sin `finishedAt` (ver M12): un
+ * export de horas no puede ser eliminado en mitad de su ejecución.
+ *
+ * Los archivos que no se pueden parsear se ignoran silenciosamente.
  *
  * @param maxAgeMs - Edad máxima en milisegundos. Por defecto 1 hora (3 600 000 ms).
  * @returns La cantidad de archivos eliminados.
@@ -251,7 +319,11 @@ export async function cleanupOldJobs(maxAgeMs = 3600000): Promise<number> {
     if (!file.endsWith(".json")) continue;
     try {
       const data = await fs.readFile(path.join(dir, file), "utf-8");
-      const job = JSON.parse(data) as JobProgress;
+      const parsed = jobProgressSchema.safeParse(JSON.parse(data));
+      if (!parsed.success) continue;
+      const job = parsed.data;
+      // M12: un job running sin finishedAt está en vuelo; nunca se borra.
+      if (!job.finishedAt && job.status === "running") continue;
       const finished = job.finishedAt ? new Date(job.finishedAt).getTime() : new Date(job.startedAt).getTime();
       if (now - finished > maxAgeMs) {
         await fs.unlink(path.join(dir, file));

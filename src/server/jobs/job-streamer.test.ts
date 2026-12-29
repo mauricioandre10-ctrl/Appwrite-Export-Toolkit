@@ -1,10 +1,11 @@
 /**
- * Tests para el job-streamer — verifica el streaming SSE de jobs de export e import.
- * Valida que se ejecute la operación correcta según el estado del job (pending, running,
- * completed, failed), que se emitan eventos de progreso/complete/error correctamente,
- * y que un subscriber solo observe sin re-ejecutar cuando el job ya está en ejecución.
+ * Tests para el job-streamer — verifica que el stream SSE es OBSERVE-ONLY
+ * (A4: un job pending nunca se ejecuta desde el GET), que la ejecución
+ * server-side (runJobExecution/startJobExecution) marca el job como failed
+ * ante cualquier excepción (A12: sin zombies "running") y que un export con
+ * status "failed" en el summary se completa con error (C1-consumidor).
  */
-import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync, mkdirSync } from "node:fs";
+import { mkdtempSync, rmSync, existsSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -15,6 +16,7 @@ const {
   getJobMock,
   updateJobMock,
   completeJobMock,
+  cleanupOldJobsMock,
   loadAppwriteConfigMock,
   loadTargetConfigMock,
 } = vi.hoisted(() => ({
@@ -23,6 +25,7 @@ const {
   getJobMock: vi.fn(),
   updateJobMock: vi.fn(async () => undefined),
   completeJobMock: vi.fn(async () => undefined),
+  cleanupOldJobsMock: vi.fn(async () => 0),
   loadAppwriteConfigMock: vi.fn(() => ({ endpoint: "https://src", projectId: "src" })),
   loadTargetConfigMock: vi.fn(() => ({ endpoint: "https://tgt", projectId: "tgt" })),
 }));
@@ -50,6 +53,7 @@ vi.mock("@/server/import/progress-store", () => ({
   getJob: getJobMock,
   updateJob: updateJobMock,
   completeJob: completeJobMock,
+  cleanupOldJobs: cleanupOldJobsMock,
 }));
 
 type JobProgress = {
@@ -73,7 +77,7 @@ type StreamEvent =
 
 function makeJob(overrides: Partial<JobProgress> = {}): JobProgress {
   return {
-    jobId: "job_test_1",
+    jobId: "export_test_1",
     type: "export",
     status: "pending",
     percent: 0,
@@ -105,6 +109,7 @@ describe("job-streamer", () => {
     getJobMock.mockReset();
     updateJobMock.mockReset();
     completeJobMock.mockReset();
+    cleanupOldJobsMock.mockReset();
   });
 
   afterEach(() => {
@@ -125,215 +130,321 @@ describe("job-streamer", () => {
     };
   }
 
-  function writeJobFile(jobId: string, job: JobProgress) {
-    const filePath = path.join(tempDir, ".jobs", `${jobId}.json`);
-    writeFileSync(filePath, JSON.stringify(job, null, 2), "utf-8");
+  function lastPayloadOf(event: StreamEvent["event"]): StreamEvent["data"] | undefined {
+    const idx = events.lastIndexOf(event);
+    return idx >= 0 ? payloads[idx] : undefined;
   }
 
-  function readJobFile(jobId: string): JobProgress {
-    const filePath = path.join(tempDir, ".jobs", `${jobId}.json`);
-    return JSON.parse(readFileSync(filePath, "utf-8")) as JobProgress;
-  }
+  describe("streamJob es observe-only (A4)", () => {
+    it("never executes a pending job: emits 'job never started' if it stays pending", async () => {
+      const job = makeJob({ status: "pending" });
+      getJobMock.mockResolvedValue(job);
 
-  it("executes the export when status is pending and emits complete", async () => {
-    const job = makeJob({ status: "pending", module: "all" });
-    exportBackupMock.mockImplementation(async () => {
-      writeJobFile(job.jobId, makeJob({ status: "running", percent: 50, phase: "exporting" }));
-      return { backupId: "bkp_xyz" };
+      const { streamJob } = await import("./job-streamer");
+      await streamJob(job.jobId, job, captureEmit(), {
+        pollIntervalMs: 5,
+        pendingStartTimeoutMs: 30,
+      });
+
+      expect(exportBackupMock).not.toHaveBeenCalled();
+      expect(importBackupMock).not.toHaveBeenCalled();
+      const err = lastPayloadOf("error-event") as { error: string } | undefined;
+      expect(err?.error).toBe("job never started");
     });
 
-    getJobMock.mockImplementation(async (jobId: string) => {
-      const onDisk = readJobFile(jobId);
-      return onDisk;
+    it("observes a pending job to completion when an external executor starts it", async () => {
+      const job = makeJob({ status: "pending", module: "all" });
+      const running = makeJob({ status: "running", percent: 50, phase: "exporting" });
+      const completed = makeJob({ status: "completed", percent: 100, result: { backupId: "bkp_ext" } });
+
+      const states = [job, running, completed];
+      let poll = 0;
+      getJobMock.mockImplementation(async () => states[Math.min(poll++, states.length - 1)]);
+
+      const { streamJob } = await import("./job-streamer");
+      await streamJob(job.jobId, job, captureEmit(), {
+        pollIntervalMs: 5,
+        pendingStartTimeoutMs: 5_000,
+      });
+
+      // El stream NUNCA ejecuta: solo observa al ejecutor externo.
+      expect(exportBackupMock).not.toHaveBeenCalled();
+      expect(importBackupMock).not.toHaveBeenCalled();
+      expect(events).toContain("progress");
+      const complete = lastPayloadOf("complete") as { redirectUrl: string } | undefined;
+      expect(complete?.redirectUrl).toContain("exported=bkp_ext");
     });
 
-    const { streamJob } = await import("./job-streamer");
-    const emit = captureEmit();
-    await streamJob(job.jobId, job, emit);
+    it("never executes a pending import job", async () => {
+      const job = makeJob({
+        jobId: "import_test_1",
+        type: "import",
+        status: "pending",
+        result: "bkp_to_import",
+      });
+      getJobMock.mockResolvedValue(job);
 
-    expect(exportBackupMock).toHaveBeenCalledTimes(1);
-    expect(events).toContain("complete");
-    const complete = payloads.find((p) => events[payloads.indexOf(p)] === "complete") as
-      | { jobId: string; status: "completed"; redirectUrl: string }
-      | undefined;
-    expect(complete?.redirectUrl).toContain("exported=bkp_xyz");
-    // The export was called with the module from the job file, not the SSE's own module.
-    expect(exportBackupMock.mock.calls[0]?.[0]?.selection).toBe("all");
-  });
+      const { streamJob } = await import("./job-streamer");
+      await streamJob(job.jobId, job, captureEmit(), {
+        pollIntervalMs: 5,
+        pendingStartTimeoutMs: 30,
+      });
 
-  it("does NOT execute the export when status is already running (observability only)", async () => {
-    const job = makeJob({ status: "running", percent: 30, phase: "exporting", module: "auth" });
-    let jobState: JobProgress = job;
+      expect(importBackupMock).not.toHaveBeenCalled();
+      expect(exportBackupMock).not.toHaveBeenCalled();
+      expect(lastPayloadOf("error-event")).toBeDefined();
+    });
 
-    // Simulate the job becoming completed by a runner 2 polls later.
-    const pollCount = { n: 0 };
-    getJobMock.mockImplementation(async () => {
-      pollCount.n += 1;
-      if (pollCount.n === 2) {
-        jobState = { ...jobState, status: "completed", percent: 100, phase: "completed", module: "all" };
+    it("does NOT execute the export when status is already running (observability only)", async () => {
+      const job = makeJob({ status: "running", percent: 30, phase: "exporting", module: "auth" });
+      let jobState: JobProgress = job;
+
+      const pollCount = { n: 0 };
+      getJobMock.mockImplementation(async () => {
+        pollCount.n += 1;
+        if (pollCount.n === 2) {
+          jobState = { ...jobState, status: "completed", percent: 100, phase: "completed", module: "all" };
+          return jobState;
+        }
         return jobState;
-      }
-      return jobState;
+      });
+
+      const { streamJob } = await import("./job-streamer");
+      await streamJob(job.jobId, job, captureEmit());
+
+      expect(exportBackupMock).not.toHaveBeenCalled();
+      expect(importBackupMock).not.toHaveBeenCalled();
+      expect(events).toContain("progress");
+      expect(events).toContain("complete");
     });
 
-    const { streamJob } = await import("./job-streamer");
-    const emit = captureEmit();
-    await streamJob(job.jobId, job, emit);
-
-    expect(exportBackupMock).not.toHaveBeenCalled();
-    expect(importBackupMock).not.toHaveBeenCalled();
-    expect(events).toContain("progress");
-    expect(events).toContain("complete");
-  });
-
-  it("emits complete immediately for a job that is already completed", async () => {
-    const job = makeJob({
-      status: "completed",
-      percent: 100,
-      result: { backupId: "bkp_done" },
-    });
-
-    const { streamJob } = await import("./job-streamer");
-    const emit = captureEmit();
-    await streamJob(job.jobId, job, emit);
-
-    expect(exportBackupMock).not.toHaveBeenCalled();
-    expect(importBackupMock).not.toHaveBeenCalled();
-    expect(events).toEqual(["complete"]);
-    const complete = payloads[0] as { redirectUrl: string };
-    expect(complete.redirectUrl).toContain("exported=bkp_done");
-  });
-
-  it("emits error-event immediately for a job that is already failed", async () => {
-    const job = makeJob({
-      status: "failed",
-      error: "boom",
-    });
-
-    const { streamJob } = await import("./job-streamer");
-    const emit = captureEmit();
-    await streamJob(job.jobId, job, emit);
-
-    expect(exportBackupMock).not.toHaveBeenCalled();
-    expect(importBackupMock).not.toHaveBeenCalled();
-    expect(events).toEqual(["error-event"]);
-    const err = payloads[0] as { error: string };
-    expect(err.error).toBe("boom");
-  });
-
-  it("observes a running export job and emits progress + complete without executing", async () => {
-    // Critical: this proves the duplicate-execution bug is fixed.
-    // A schedule manual run creates 2 EventSource subscribers (card + feedback
-    // banner). Without the gate, both would call exportBackup. With the gate,
-    // only the runner executes; both subscribers just observe.
-    const job = makeJob({
-      status: "running",
-      percent: 10,
-      phase: "exporting",
-      module: "auth",
-    });
-
-    let pollCount = 0;
-    getJobMock.mockImplementation(async () => {
-      pollCount += 1;
-      if (pollCount === 1) {
-        return { ...job, percent: 30, module: "auth" };
-      }
-      if (pollCount === 2) {
-        return { ...job, percent: 60, module: "databases" };
-      }
-      // Terminal
-      return {
-        ...job,
+    it("emits complete immediately for a job that is already completed", async () => {
+      const job = makeJob({
         status: "completed",
         percent: 100,
-        module: "all",
-        result: { backupId: "bkp_runner_only" },
-      };
+        result: { backupId: "bkp_done" },
+      });
+
+      const { streamJob } = await import("./job-streamer");
+      await streamJob(job.jobId, job, captureEmit());
+
+      expect(exportBackupMock).not.toHaveBeenCalled();
+      expect(importBackupMock).not.toHaveBeenCalled();
+      expect(events).toEqual(["complete"]);
+      const complete = payloads[0] as { redirectUrl: string };
+      expect(complete.redirectUrl).toContain("exported=bkp_done");
     });
 
-    const { streamJob } = await import("./job-streamer");
-    const emit = captureEmit();
-    await streamJob(job.jobId, job, emit);
+    it("emits error-event immediately for a job that is already failed", async () => {
+      const job = makeJob({
+        status: "failed",
+        error: "boom",
+      });
 
-    // The streamer did NOT start a new export — it only observed.
-    expect(exportBackupMock).not.toHaveBeenCalled();
+      const { streamJob } = await import("./job-streamer");
+      await streamJob(job.jobId, job, captureEmit());
 
-    // It did emit progress events as the job file changed.
-    const progressPayloads = payloads.filter(
-      (_, i) => events[i] === "progress",
-    ) as Array<{ jobId: string; percent: number; phase: string; module: string; detail: string }>;
-    expect(progressPayloads.length).toBeGreaterThanOrEqual(2);
-    const percents = progressPayloads.map((p) => p.percent);
-    expect(percents).toContain(30);
-    expect(percents).toContain(60);
+      expect(exportBackupMock).not.toHaveBeenCalled();
+      expect(importBackupMock).not.toHaveBeenCalled();
+      expect(events).toEqual(["error-event"]);
+      const err = payloads[0] as { error: string };
+      expect(err.error).toBe("boom");
+    });
 
-    // It emitted a final complete event with the runner's backupId.
-    expect(events).toContain("complete");
-    const completePayload = payloads.find(
-      (_, i) => events[i] === "complete",
-    ) as { redirectUrl: string };
-    expect(completePayload.redirectUrl).toContain("exported=bkp_runner_only");
+    it("observes a running export job and emits progress + complete without executing", async () => {
+      // Critical: this proves the duplicate-execution bug is fixed.
+      // A schedule manual run creates 2 EventSource subscribers (card + feedback
+      // banner). With the gate, both would call exportBackup. With observe-only
+      // streams, neither executes; the runner does.
+      const job = makeJob({
+        status: "running",
+        percent: 10,
+        phase: "exporting",
+        module: "auth",
+      });
+
+      let pollCount = 0;
+      getJobMock.mockImplementation(async () => {
+        pollCount += 1;
+        if (pollCount === 1) {
+          return { ...job, percent: 30, module: "auth" };
+        }
+        if (pollCount === 2) {
+          return { ...job, percent: 60, module: "databases" };
+        }
+        // Terminal
+        return {
+          ...job,
+          status: "completed",
+          percent: 100,
+          module: "all",
+          result: { backupId: "bkp_runner_only" },
+        };
+      });
+
+      const { streamJob } = await import("./job-streamer");
+      await streamJob(job.jobId, job, captureEmit());
+
+      // The streamer did NOT start a new export — it only observed.
+      expect(exportBackupMock).not.toHaveBeenCalled();
+
+      // It did emit progress events as the job file changed.
+      const progressPayloads = payloads.filter(
+        (_, i) => events[i] === "progress",
+      ) as Array<{ jobId: string; percent: number; phase: string; module: string; detail: string }>;
+      expect(progressPayloads.length).toBeGreaterThanOrEqual(2);
+      const percents = progressPayloads.map((p) => p.percent);
+      expect(percents).toContain(30);
+      expect(percents).toContain(60);
+
+      // It emitted a final complete event with the runner's backupId.
+      expect(events).toContain("complete");
+      const completePayload = payloads.find(
+        (_, i) => events[i] === "complete",
+      ) as { redirectUrl: string };
+      expect(completePayload.redirectUrl).toContain("exported=bkp_runner_only");
+    });
+
+    it("emits error-event when observing a running job that later fails", async () => {
+      const job = makeJob({ status: "running", percent: 10, phase: "exporting" });
+
+      let pollCount = 0;
+      getJobMock.mockImplementation(async () => {
+        pollCount += 1;
+        if (pollCount <= 1) {
+          return job;
+        }
+        return { ...job, status: "failed", error: "runner crashed" };
+      });
+
+      const { streamJob } = await import("./job-streamer");
+      await streamJob(job.jobId, job, captureEmit());
+
+      expect(exportBackupMock).not.toHaveBeenCalled();
+      expect(events).toContain("error-event");
+      const errPayload = payloads.find((_, i) => events[i] === "error-event") as { error: string };
+      expect(errPayload.error).toBe("runner crashed");
+    });
+
+    it("does not call exportBackup when job file vanishes mid-observation", async () => {
+      const job = makeJob({ status: "running" });
+      let pollCount = 0;
+      getJobMock.mockImplementation(async () => {
+        pollCount += 1;
+        if (pollCount === 1) return job;
+        return undefined;
+      });
+
+      const { streamJob } = await import("./job-streamer");
+      await streamJob(job.jobId, job, captureEmit());
+
+      expect(exportBackupMock).not.toHaveBeenCalled();
+      expect(events).toContain("error-event");
+    });
   });
 
-  it("emits error-event when observing a running job that later fails", async () => {
-    const job = makeJob({ status: "running", percent: 10, phase: "exporting" });
+  describe("runJobExecution (A12 + C1-consumidor)", () => {
+    it("marks the job failed via completeJob when exportBackup throws (no zombie)", async () => {
+      const job = makeJob({ status: "pending" });
+      getJobMock.mockResolvedValue(job);
+      exportBackupMock.mockRejectedValue(new Error("boom"));
 
-    let pollCount = 0;
-    getJobMock.mockImplementation(async () => {
-      pollCount += 1;
-      if (pollCount <= 1) {
-        return job;
-      }
-      return { ...job, status: "failed", error: "runner crashed" };
+      const { runJobExecution } = await import("./job-streamer");
+      await expect(runJobExecution(job)).rejects.toThrow("boom");
+
+      // A12: completeJob con error ANTES de relanzar.
+      expect(completeJobMock).toHaveBeenCalledWith(job.jobId, undefined, "boom");
+      expect(updateJobMock).toHaveBeenCalledWith(job.jobId, { status: "running" });
     });
 
-    const { streamJob } = await import("./job-streamer");
-    const emit = captureEmit();
-    await streamJob(job.jobId, job, emit);
+    it("marks the job failed when the job has no backupId (import)", async () => {
+      const job = makeJob({ jobId: "import_test_2", type: "import", status: "pending", result: undefined });
+      getJobMock.mockResolvedValue(job);
 
-    expect(exportBackupMock).not.toHaveBeenCalled();
-    expect(events).toContain("error-event");
-    const errPayload = payloads.find((_, i) => events[i] === "error-event") as { error: string };
-    expect(errPayload.error).toBe("runner crashed");
+      const { runJobExecution } = await import("./job-streamer");
+      await expect(runJobExecution(job)).rejects.toThrow(/backupId/);
+
+      expect(completeJobMock).toHaveBeenCalledWith(job.jobId, undefined, expect.stringContaining("backupId"));
+      expect(importBackupMock).not.toHaveBeenCalled();
+    });
+
+    it("skips execution when the job is no longer pending", async () => {
+      const pending = makeJob({ status: "pending" });
+      const running = makeJob({ status: "running", percent: 10 });
+      getJobMock.mockResolvedValue(running);
+
+      const { runJobExecution } = await import("./job-streamer");
+      await runJobExecution(pending);
+
+      expect(exportBackupMock).not.toHaveBeenCalled();
+      expect(updateJobMock).not.toHaveBeenCalled();
+      expect(completeJobMock).not.toHaveBeenCalled();
+    });
+
+    it("completes the job with error when the export summary status is 'failed' (C1)", async () => {
+      const job = makeJob({ status: "pending" });
+      const summary = { backupId: "bkp_partial", status: "failed", warnings: ["Module auth failed: boom"] };
+      getJobMock.mockResolvedValue(job);
+      exportBackupMock.mockResolvedValue(summary);
+
+      const { runJobExecution } = await import("./job-streamer");
+      await runJobExecution(job);
+
+      expect(exportBackupMock).toHaveBeenCalledTimes(1);
+      expect(completeJobMock).toHaveBeenCalledWith(
+        job.jobId,
+        summary,
+        expect.stringContaining("failed"),
+      );
+    });
+
+    it("completes the job successfully when the export summary status is not 'failed'", async () => {
+      const job = makeJob({ status: "pending" });
+      const summary = { backupId: "bkp_ok", status: "complete" };
+      getJobMock.mockResolvedValue(job);
+      exportBackupMock.mockResolvedValue(summary);
+
+      const { runJobExecution } = await import("./job-streamer");
+      await runJobExecution(job);
+
+      expect(completeJobMock).toHaveBeenCalledWith(job.jobId, summary);
+    });
+
+    it("completes a successful import with its result", async () => {
+      const job = makeJob({
+        jobId: "import_test_3",
+        type: "import",
+        status: "pending",
+        module: "auth",
+        result: "bkp_to_import",
+      });
+      getJobMock.mockResolvedValue(job);
+      importBackupMock.mockResolvedValue({ status: "complete", backupId: "bkp_to_import" });
+
+      const { runJobExecution } = await import("./job-streamer");
+      await runJobExecution(job);
+
+      expect(importBackupMock).toHaveBeenCalledTimes(1);
+      expect(importBackupMock.mock.calls[0]?.[0]?.backupPath).toBe("bkp_to_import");
+      expect(completeJobMock).toHaveBeenCalledWith(
+        job.jobId,
+        { status: "complete", backupId: "bkp_to_import" },
+      );
+    });
   });
 
-  it("import path: executes the import when status is pending", async () => {
-    const job = makeJob({
-      jobId: "job_imp_1",
-      type: "import",
-      status: "pending",
-      module: "auth",
-      result: "bkp_to_import",
+  describe("startJobExecution (fire-and-forget)", () => {
+    it("swallows execution errors after completing the job (no unhandled rejection)", async () => {
+      const job = makeJob({ status: "pending" });
+      getJobMock.mockResolvedValue(job);
+      exportBackupMock.mockRejectedValue(new Error("boom"));
+
+      const { startJobExecution } = await import("./job-streamer");
+      startJobExecution(job);
+
+      await vi.waitFor(() => {
+        expect(completeJobMock).toHaveBeenCalledWith(job.jobId, undefined, "boom");
+      });
     });
-    importBackupMock.mockResolvedValue({ status: "complete" });
-
-    const { streamJob } = await import("./job-streamer");
-    const emit = captureEmit();
-    await streamJob(job.jobId, job, emit);
-
-    expect(importBackupMock).toHaveBeenCalledTimes(1);
-    expect(importBackupMock.mock.calls[0]?.[0]?.backupPath).toBe("bkp_to_import");
-    expect(events).toContain("complete");
-    const complete = payloads.find((_, i) => events[i] === "complete") as { redirectUrl: string };
-    expect(complete.redirectUrl).toContain("imported=bkp_to_import");
-    expect(complete.redirectUrl).toContain("importStatus=complete");
-  });
-
-  it("does not call exportBackup when job file vanishes mid-observation", async () => {
-    const job = makeJob({ status: "running" });
-    let pollCount = 0;
-    getJobMock.mockImplementation(async () => {
-      pollCount += 1;
-      if (pollCount === 1) return job;
-      return undefined;
-    });
-
-    const { streamJob } = await import("./job-streamer");
-    const emit = captureEmit();
-    await streamJob(job.jobId, job, emit);
-
-    expect(exportBackupMock).not.toHaveBeenCalled();
-    expect(events).toContain("error-event");
   });
 });

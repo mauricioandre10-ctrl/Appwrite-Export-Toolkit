@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, rmSync, existsSync, readFileSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -144,6 +144,46 @@ describe("schedules storage", () => {
 
     resetSchedulesDirCache();
     process.env.BACKUP_OUTPUT_DIR = tempDir;
+  });
+
+  it("does not persist nextRunAt (the UI recomputes it live)", async () => {
+    const { resetSchedulesDirCache, createSchedule } = await import("./storage");
+    resetSchedulesDirCache();
+
+    const created = createSchedule({
+      name: "No nextRunAt",
+      cronExpression: "0 0 * * *",
+      timezone: "UTC",
+      module: "all",
+      target: "source",
+      enabled: true,
+    });
+
+    const raw = JSON.parse(readFileSync(path.join(resolveDir(), `${created.id}.json`), "utf-8")) as Record<string, unknown>;
+    expect(raw.nextRunAt).toBeUndefined();
+  });
+
+  it("throws a clear error in production when no directory is writable (M11)", async () => {
+    vi.resetModules();
+    vi.doMock("node:fs", async () => {
+      const actual = await vi.importActual<typeof import("node:fs")>("node:fs");
+      return {
+        ...actual,
+        mkdirSync: () => {
+          throw Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" });
+        },
+      };
+    });
+    vi.stubEnv("NODE_ENV", "production");
+
+    try {
+      const { getSchedulesDir } = await import("./storage");
+      expect(() => getSchedulesDir()).toThrow(/writable schedules directory/i);
+    } finally {
+      vi.unstubAllEnvs();
+      vi.doUnmock("node:fs");
+      vi.resetModules();
+    }
   });
 
   function resolveDir(): string {

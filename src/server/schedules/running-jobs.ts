@@ -44,19 +44,3 @@ export function getCurrentJob(scheduleId: string): string | undefined {
 export function clearCurrentJob(scheduleId: string): void {
   currentJobs.delete(scheduleId);
 }
-
-/**
- * Lista todos los jobs actualmente en ejecución con sus schedule IDs asociados.
- *
- * Útil para diagnóstico y monitoreo: muestra qué schedules están ocupados
- * en este momento.
- *
- * @returns Array de objetos `{ scheduleId, jobId }` representando cada job activo.
- *   Retorna un array vacío si no hay jobs en ejecución.
- *
- * @edge-cases
- * - El orden del array no tiene garantía de ordenación.
- */
-export function listCurrentJobs(): Array<{ scheduleId: string; jobId: string }> {
-  return Array.from(currentJobs.entries()).map(([scheduleId, jobId]) => ({ scheduleId, jobId }));
-}

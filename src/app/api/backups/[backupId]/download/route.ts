@@ -1,3 +1,4 @@
+import { statSync } from "node:fs";
 import { PassThrough } from "node:stream";
 
 import { cookies } from "next/headers";
@@ -8,6 +9,8 @@ import { loadAppwriteConfig } from "@/server/appwrite/config";
 import { resolveManagedBackupPath } from "@/server/backups/catalog";
 import { isValidSessionToken, sessionCookieName } from "@/server/auth/session";
 import { validateCsrfToken, getCsrfTokenFromRequest } from "@/server/auth/csrf";
+import { isSessionRateLimited, recordSessionRequest } from "@/server/auth/rate-limit";
+import { logger } from "@/server/utils/logger";
 
 export const dynamic = "force-dynamic";
 
@@ -20,8 +23,10 @@ type RouteContext = {
 /**
  * Descarga un backup existente como archivo comprimido `.tar.gz`.
  *
- * Valida que el directorio del backup exista en disco y crea un stream de
- * datos comprimidos con gzip. El archivo se descarga con el nombre `{backupId}.tar.gz`.
+ * Verifica que el directorio del backup exista en disco (antes de residir
+ * la response) y crea un stream de datos comprimidos con gzip. El stream tar
+ * tiene handler de error propio (log + destroy) para que un fallo de I/O no
+ * tumbe el proceso. El archivo se descarga con el nombre `{backupId}.tar.gz`.
  *
  * @param request - Request HTTP. El body no se usa; el backupId se obtiene de la URL.
  * @param context - Contexto de ruta con `params.backupId` (identificador del backup).
@@ -32,7 +37,8 @@ type RouteContext = {
  *
  * @error 401 - No se proporcionó un token de sesión válido.
  * @error 403 - El token CSRF no es válido.
- * @error 500 - Error al comprimir o enviar el archivo (directorios inexistentes, permisos, etc.).
+ * @error 404 - El backup no existe o su directorio no está en disco.
+ * @error 429 - La sesión excedió el rate limit de requests.
  */
 export async function POST(request: Request, context: RouteContext) {
   const cookieStore = await cookies();
@@ -42,9 +48,18 @@ export async function POST(request: Request, context: RouteContext) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
+  // web-B2: rate limiting por sesión también en descargas.
+  if (sessionToken && isSessionRateLimited(sessionToken)) {
+    return NextResponse.json({ error: "Rate limit exceeded" }, { status: 429 });
+  }
+
   const csrfToken = await getCsrfTokenFromRequest(request);
   if (!(await validateCsrfToken(csrfToken))) {
     return NextResponse.json({ error: "CSRF validation failed" }, { status: 403 });
+  }
+
+  if (sessionToken) {
+    recordSessionRequest(sessionToken);
   }
 
   const { backupId } = await context.params;
@@ -53,22 +68,43 @@ export async function POST(request: Request, context: RouteContext) {
   let backupRoot: string;
   try {
     backupRoot = resolveManagedBackupPath(config.BACKUP_OUTPUT_DIR, backupId);
+    // web-B1: verificar existencia del directorio antes de residir la response.
+    statSync(backupRoot);
   } catch {
     return NextResponse.json({ error: "Backup not found" }, { status: 404 });
   }
 
   const passthrough = new PassThrough();
 
-  tar
-    .create(
-      {
-        cwd: backupRoot,
-        gzip: true,
-        portable: true,
-      },
-      ["."],
-    )
-    .pipe(passthrough);
+  const tarStream = tar.create(
+    {
+      cwd: backupRoot,
+      gzip: true,
+      portable: true,
+    },
+    ["."],
+  );
+
+  // web-B1: un stream tar sin handler de error lanza un 'error' no capturado
+  // que tumba el proceso (DoS autenticado). Loguear y destruir en su lugar.
+  tarStream.on("error", (err) => {
+    logger.error(
+      { backupId, err: err instanceof Error ? err.message : String(err) },
+      "tar stream error during backup download",
+    );
+    passthrough.destroy(err instanceof Error ? err : undefined);
+  });
+
+  // Si el cliente corta la conexión, el destroy del passthrough puede emitir
+  // error; absorberlo para no tumbar el proceso.
+  passthrough.on("error", (err) => {
+    logger.warn(
+      { backupId, err: err instanceof Error ? err.message : String(err) },
+      "download stream error (client disconnect or I/O failure)",
+    );
+  });
+
+  tarStream.pipe(passthrough);
 
   return new Response(passthrough as unknown as ReadableStream, {
     headers: {

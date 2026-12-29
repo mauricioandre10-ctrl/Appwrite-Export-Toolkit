@@ -1,4 +1,4 @@
-import { mkdirSync, accessSync, readFileSync, writeFileSync, readdirSync, rmSync, renameSync, statSync } from "node:fs";
+import { mkdirSync, accessSync, constants, readFileSync, writeFileSync, readdirSync, rmSync, renameSync, statSync } from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { randomUUID } from "node:crypto";
@@ -26,20 +26,26 @@ function resolveSchedulesDir(): string {
     process.env.BACKUP_OUTPUT_DIR,
     "/data",
     path.resolve(process.cwd(), ".data"),
-    os.tmpdir(),
   ].filter((value): value is string => typeof value === "string" && value.length > 0);
 
   for (const candidate of candidates) {
     const resolved = path.resolve(candidate, SCHEDULES_DIRNAME);
     try {
       mkdirSync(resolved, { recursive: true });
-      accessSync(resolved);
+      accessSync(resolved, constants.W_OK);
       cachedDir = resolved;
       logger.info({ dir: resolved, source: candidate }, "Schedules directory resolved");
       return resolved;
     } catch {
       // try next candidate
     }
+  }
+
+  // M11: en producción nunca se hace fallback silencioso a tmpdir.
+  if (process.env.NODE_ENV === "production") {
+    throw new Error(
+      "No writable schedules directory. Set BACKUP_OUTPUT_DIR to a writable path (e.g. /data).",
+    );
   }
 
   const fallback = path.join(os.tmpdir(), SCHEDULES_DIRNAME);
@@ -84,7 +90,6 @@ function toSummary(schedule: Schedule): ScheduleSummary {
     lastRunAt: schedule.lastRunAt,
     lastRunStatus: schedule.lastRunStatus,
     lastRunJobId: schedule.lastRunJobId,
-    nextRunAt: schedule.nextRunAt,
   };
 }
 
@@ -247,27 +252,6 @@ export function appendRun(id: string, run: ScheduleRun): Schedule | null {
     lastRunJobId,
     updatedAt: new Date().toISOString(),
   });
-}
-
-/**
- * Actualiza la fecha de la próxima ejecución programada de un schedule.
- * Se usa para reprogramar o cancelar la siguiente ejecución.
- *
- * @param id - Identificador del schedule.
- * @param nextRunAt - Fecha ISO de la próxima ejecución, o undefined para desprogramar.
- * @returns El schedule actualizado o null si no se encontró.
- */
-export function setNextRun(id: string, nextRunAt: string | undefined): Schedule | null {
-  const current = getSchedule(id);
-  if (current === null) return null;
-
-  const next: Schedule = {
-    ...current,
-    nextRunAt,
-    updatedAt: new Date().toISOString(),
-  };
-
-  return persistSchedule(next);
 }
 
 /**

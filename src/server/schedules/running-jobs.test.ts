@@ -1,16 +1,16 @@
 /**
  * Tests para el registro de jobs en ejecución — verifica el store en memoria
- * que mapea scheduleId → jobId, incluyendo set, get, clear y list.
+ * que mapea scheduleId → jobId, incluyendo set, get y clear.
  */
 import { afterEach, describe, expect, it } from "vitest";
 
-import { clearCurrentJob, getCurrentJob, listCurrentJobs, setCurrentJob } from "./running-jobs";
+import { clearCurrentJob, getCurrentJob, setCurrentJob } from "./running-jobs";
 
 describe("running-jobs registry", () => {
   afterEach(() => {
-    for (const { scheduleId } of listCurrentJobs()) {
-      clearCurrentJob(scheduleId);
-    }
+    clearCurrentJob("sch_a");
+    clearCurrentJob("sch_b");
+    clearCurrentJob("sch_x");
   });
 
   it("stores and retrieves a jobId by scheduleId", () => {
@@ -26,7 +26,6 @@ describe("running-jobs registry", () => {
     setCurrentJob("sch_x", "job_1");
     setCurrentJob("sch_x", "job_2");
     expect(getCurrentJob("sch_x")).toBe("job_2");
-    expect(listCurrentJobs()).toHaveLength(1);
   });
 
   it("clears a jobId without touching others", () => {
@@ -37,7 +36,7 @@ describe("running-jobs registry", () => {
     expect(getCurrentJob("sch_b")).toBe("job_2");
   });
 
-  it("returns an empty list when nothing is registered", () => {
-    expect(listCurrentJobs()).toEqual([]);
+  it("returns undefined when nothing is registered", () => {
+    expect(getCurrentJob("sch_unknown")).toBeUndefined();
   });
 });

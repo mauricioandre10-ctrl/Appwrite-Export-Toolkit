@@ -2,7 +2,7 @@ import { cookies } from "next/headers";
 import { NextResponse } from "next/server";
 
 import { isValidSessionToken, sessionCookieName } from "@/server/auth/session";
-import { getJob } from "@/server/import/progress-store";
+import { getJob, isValidJobId } from "@/server/import/progress-store";
 
 export const dynamic = "force-dynamic";
 
@@ -20,6 +20,7 @@ export const dynamic = "force-dynamic";
  * @requires_auth - Requiere un token de sesión válido en la cookie de sesión.
  *   No requiere CSRF ya que es solo lectura (GET).
  *
+ * @error 400 - El `jobId` no tiene un formato válido.
  * @error 401 - No se proporcionó un token de sesión válido.
  * @error 404 - No se encontró un job con el `jobId` dado.
  */
@@ -35,6 +36,11 @@ export async function GET(
   }
 
   const { jobId } = await params;
+  // A3: validar el jobId de la URL antes de tocar disco (400 estático).
+  if (!isValidJobId(jobId)) {
+    return NextResponse.json({ error: "Invalid jobId" }, { status: 400 });
+  }
+
   const job = await getJob(jobId);
 
   if (job === undefined) {

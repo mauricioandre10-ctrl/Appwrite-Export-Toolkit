@@ -4,6 +4,7 @@ import { NextResponse } from "next/server";
 
 import { isValidSessionToken, sessionCookieName } from "@/server/auth/session";
 import { validateCsrfToken, getCsrfTokenFromRequest } from "@/server/auth/csrf";
+import { isSessionRateLimited, recordSessionRequest } from "@/server/auth/rate-limit";
 import { getNextRun, register as registerSchedule } from "@/server/schedules/scheduler-engine";
 import { getCurrentJob } from "@/server/schedules/running-jobs";
 import { createSchedule, getSchedule, listScheduleSummaries } from "@/server/schedules/storage";
@@ -89,8 +90,9 @@ export async function GET(): Promise<NextResponse> {
  * @errors
  * - `400` si el body no es JSON válido o no pasa la validación del schema.
  * - `400` si la expresión cron o timezone son inválidas.
- * - `403` si falla la validación CSRF.
  * - `401` si no hay sesión válida.
+ * - `403` si falla la validación CSRF.
+ * - `429` si la sesión excedió el rate limit de requests.
  * - `500` si el registro en el motor de schedules falla.
  */
 export async function POST(request: Request): Promise<NextResponse> {
@@ -101,9 +103,18 @@ export async function POST(request: Request): Promise<NextResponse> {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
+  // web-B2: rate limiting por sesión también en mutaciones de schedules.
+  if (sessionToken && isSessionRateLimited(sessionToken)) {
+    return NextResponse.json({ error: "Rate limit exceeded" }, { status: 429 });
+  }
+
   const csrfToken = await getCsrfTokenFromRequest(request);
   if (!(await validateCsrfToken(csrfToken))) {
     return NextResponse.json({ error: "CSRF validation failed" }, { status: 403 });
+  }
+
+  if (sessionToken) {
+    recordSessionRequest(sessionToken);
   }
 
   let body: unknown;

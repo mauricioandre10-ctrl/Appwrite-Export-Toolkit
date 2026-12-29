@@ -4,6 +4,7 @@ import { NextResponse } from "next/server";
 
 import { isValidSessionToken, sessionCookieName } from "@/server/auth/session";
 import { validateCsrfToken, getCsrfTokenFromRequest } from "@/server/auth/csrf";
+import { isSessionRateLimited, recordSessionRequest } from "@/server/auth/rate-limit";
 import { deleteSchedule, getSchedule, updateSchedule } from "@/server/schedules/storage";
 import { refreshAfterPatch, unregister } from "@/server/schedules/scheduler-engine";
 import { schedulePatchSchema } from "@/server/schedules/types";
@@ -38,9 +39,18 @@ export async function PATCH(request: Request, context: RouteContext): Promise<Ne
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
+  // web-B2: rate limiting por sesión también en mutaciones de schedules.
+  if (sessionToken && isSessionRateLimited(sessionToken)) {
+    return NextResponse.json({ error: "Rate limit exceeded" }, { status: 429 });
+  }
+
   const csrfToken = await getCsrfTokenFromRequest(request);
   if (!(await validateCsrfToken(csrfToken))) {
     return NextResponse.json({ error: "CSRF validation failed" }, { status: 403 });
+  }
+
+  if (sessionToken) {
+    recordSessionRequest(sessionToken);
   }
 
   const { id } = await context.params;
@@ -106,9 +116,18 @@ export async function DELETE(request: Request, context: RouteContext): Promise<N
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
+  // web-B2: rate limiting por sesión también en mutaciones de schedules.
+  if (sessionToken && isSessionRateLimited(sessionToken)) {
+    return NextResponse.json({ error: "Rate limit exceeded" }, { status: 429 });
+  }
+
   const csrfToken = await getCsrfTokenFromRequest(request);
   if (!(await validateCsrfToken(csrfToken))) {
     return NextResponse.json({ error: "CSRF validation failed" }, { status: 403 });
+  }
+
+  if (sessionToken) {
+    recordSessionRequest(sessionToken);
   }
 
   const { id } = await context.params;

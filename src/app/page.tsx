@@ -17,9 +17,10 @@ import { BackupWarnings } from "@/components/backup-warnings";
 import { PasswordInput } from "./password-input";
 import { CsrfTokenInput } from "./csrf-token";
 import { BatchDeleteBar } from "./batch-delete-bar";
-import { sessionCookieName, getLoginConfig, createSessionToken, safeEqual, isValidSessionToken } from "@/server/auth/session";
+import { sessionCookieName, getLoginConfig, safeEqual, isValidSessionToken } from "@/server/auth/session";
+import { createSession, destroySession } from "@/server/auth/session-store";
 import { validateCsrfToken, getCsrfToken } from "@/server/auth/csrf";
-import { isRateLimited, recordFailedAttempt, resetAttempts } from "@/server/auth/rate-limit";
+import { extractClientIp, isRateLimited, recordFailedAttempt, resetAttempts } from "@/server/auth/rate-limit";
 
 /** Limpia mensajes de error para evitar filtrar paths del sistema al usuario. */
 function sanitizeErrorMessage(error: unknown, fallback: string): string {
@@ -1126,9 +1127,11 @@ async function loginAction(formData: FormData) {
   "use server";
 
   const headerStore = await headers();
-  const ip = headerStore.get("x-forwarded-for")?.split(",")[0]?.trim()
-    ?? headerStore.get("x-real-ip")
-    ?? "127.0.0.1";
+  // A2: la ÚLTIMA entrada de X-Forwarded-For es el hop que añade el proxy
+  // inverso de confianza; las anteriores las puede falsificar el cliente.
+  // Config recomendada de Traefik (forwardedHeaders.trustedIPs) documentada
+  // en extractClientIp. El fallback "127.0.0.1" solo aplica sin proxy (dev).
+  const ip = extractClientIp(headerStore);
 
   if (isRateLimited(ip)) {
     redirect("/?error=rate-limited");
@@ -1146,9 +1149,12 @@ async function loginAction(formData: FormData) {
 
   resetAttempts(ip);
 
+  // A1: token OPACO aleatorio + store server-side (revocable y con expiración
+  // deslizante). Reiniciar el proceso invalida las sesiones (re-login).
+  const token = createSession(loginConfig.user);
   const cookieStore = await cookies();
   const isSecure = process.env.NODE_ENV === "production" || process.env.COOKIE_SECURE === "1";
-  cookieStore.set(sessionCookieName, createSessionToken(loginConfig.user, loginConfig.password), {
+  cookieStore.set(sessionCookieName, token, {
     httpOnly: true,
     sameSite: "lax",
     secure: isSecure,
@@ -1166,6 +1172,8 @@ async function logoutAction(formData: FormData) {
   await requireCsrf(formData);
 
   const cookieStore = await cookies();
+  // A1: revocación real de la sesión server-side (no solo borrar la cookie).
+  destroySession(cookieStore.get(sessionCookieName)?.value);
   cookieStore.delete(sessionCookieName);
   redirect("/?loggedOut=1");
 }

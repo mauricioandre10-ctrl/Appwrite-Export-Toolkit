@@ -3,6 +3,7 @@ import { NextResponse } from "next/server";
 
 import { isValidSessionToken, sessionCookieName } from "@/server/auth/session";
 import { validateCsrfToken, getCsrfTokenFromRequest } from "@/server/auth/csrf";
+import { isSessionRateLimited, recordSessionRequest } from "@/server/auth/rate-limit";
 import { createJob, createJobId, updateJob } from "@/server/import/progress-store";
 import { acquireLock, releaseLock } from "@/server/schedules/lock";
 import { appendRun } from "@/server/schedules/storage";
@@ -30,9 +31,18 @@ export async function POST(request: Request, context: RouteContext): Promise<Nex
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
+  // web-B2: rate limiting por sesión también en el run manual.
+  if (sessionToken && isSessionRateLimited(sessionToken)) {
+    return NextResponse.json({ error: "Rate limit exceeded" }, { status: 429 });
+  }
+
   const csrfToken = await getCsrfTokenFromRequest(request);
   if (!(await validateCsrfToken(csrfToken))) {
     return NextResponse.json({ error: "CSRF validation failed" }, { status: 403 });
+  }
+
+  if (sessionToken) {
+    recordSessionRequest(sessionToken);
   }
 
   const { id } = await context.params;
@@ -49,29 +59,39 @@ export async function POST(request: Request, context: RouteContext): Promise<Nex
     );
   }
 
-  // Pre-allocate the jobId so the client can subscribe to SSE immediately and the
-  // running-job registry is populated before the export starts.
-  const jobId = await createJobId("export");
-  const startedAt = new Date();
+  // A17: todo el preámbulo va en try/catch; si algo falla se libera el lock
+  // para no dejarlo colgado (el heartbeat lo mantendría vivo 30 min más).
+  let jobId: string;
+  try {
+    jobId = await createJobId("export");
+    const startedAt = new Date();
 
-  await createJob(jobId, "export");
-  // Mark the job as "running" BEFORE the fire-and-forget so any client that
-  // subscribes to the SSE stream sees status="running" and observes the runner
-  // (via job-file polling) instead of starting its own duplicate export.
-  // Without this, two simultaneous EventSource subscribers (card + feedback
-  // banner) would each call exportBackup and create extra phantom backups.
-  await updateJob(jobId, {
-    status: "running",
-    module: schedule.module,
-    detail: `Manual run de "${schedule.name}"`,
-  });
-  appendRun(id, {
-    ranAt: startedAt.toISOString(),
-    status: "running",
-    trigger: "manual",
-    jobId,
-  });
-  setCurrentJob(id, jobId);
+    await createJob(jobId, "export");
+    // Mark the job as "running" BEFORE the fire-and-forget so any client that
+    // subscribes to the SSE stream sees status="running" and observes the runner
+    // (via job-file polling) instead of starting its own duplicate export.
+    // Without this, two simultaneous EventSource subscribers (card + feedback
+    // banner) would each call exportBackup and create extra phantom backups.
+    await updateJob(jobId, {
+      status: "running",
+      module: schedule.module,
+      detail: `Manual run de "${schedule.name}"`,
+    });
+    appendRun(id, {
+      ranAt: startedAt.toISOString(),
+      status: "running",
+      trigger: "manual",
+      jobId,
+    });
+    setCurrentJob(id, jobId);
+  } catch (err) {
+    releaseLock(id);
+    logger.error(
+      { id, err: err instanceof Error ? err.message : String(err) },
+      "Manual run preamble failed; lock released",
+    );
+    return NextResponse.json({ error: "Failed to start run" }, { status: 500 });
+  }
 
   // Fire-and-forget the export; the client watches the jobId in the SSE stream.
   void (async () => {

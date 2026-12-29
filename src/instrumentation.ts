@@ -1,21 +1,35 @@
 /**
- * Hook de instrumentación de Next.js: arranca el motor de schedules al iniciar el servidor Node.js.
+ * Hook de instrumentación de Next.js: arranca el motor de schedules al iniciar
+ * el servidor Node.js y cablea SIGTERM/SIGINT para un drain acotado (ver A18).
  *
- * Se ejecuta una sola vez durante el cold start del servidor. Verifica que el runtime
- * sea Node.js (no Edge) y que el scheduler no esté deshabilitado por variable de entorno.
- * Si todo está correcto, importa dinámicamente el motor de schedules y lo arranca.
+ * Se ejecuta una sola vez durante el cold start del servidor. Verifica que el
+ * runtime sea Node.js (no Edge) y que el scheduler no esté deshabilitado por
+ * variable de entorno. Si todo está correcto, importa dinámicamente el motor
+ * de schedules, lo arranca (logueando con pino, nunca console) e instala los
+ * handlers de apagado.
  *
  * @returns `Promise<void>` — no retorna valores; los errores se capturan y loguean.
  *
  * @errors
  * - Si la importación dinámica falla (módulo no encontrado), se loguea el error y se ignora.
- * - Si `bootstrap()` lanza excepción, se loguea y se ignora (el servidor sigue levantando).
+ * - Si `bootstrap()` lanza excepción, se loguea y se ignora (el servidor sigue levantando),
+ *   pero los schedules quedarán muertos: el error es visible en los logs y en
+ *   /api/health (scheduler.registered = 0).
  *
  * @edge-cases
  * - En runtime Edge (`NEXT_RUNTIME !== "nodejs"`) no hace nada.
- * - Si `SCHEDULER_DISABLED=1`, no arranca el motor de schedules.
+ * - Si `SCHEDULER_DISABLED=1`, no arranca el motor ni instala handlers de shutdown.
  * - El import dinámico evita que los módulos de schedules se carguen en Edge runtime.
+ * - Un segundo `register()` (hot reload en dev) no vuelve a arrancar ni a
+ *   registrar handlers.
  */
+
+/** Tope del drain de ticks en vuelo al recibir SIGTERM/SIGINT (ver A18). */
+const SHUTDOWN_DRAIN_MS = 30_000;
+
+let bootstrapped = false;
+let shutdownHandlersInstalled = false;
+
 export async function register(): Promise<void> {
   if (process.env.NEXT_RUNTIME !== "nodejs") {
     return;
@@ -25,13 +39,62 @@ export async function register(): Promise<void> {
     return;
   }
 
+  if (bootstrapped) {
+    return;
+  }
+
+  const { logger } = await import("@/server/utils/logger");
+
   try {
     const { bootstrap } = await import("./server/schedules/scheduler-engine");
     const { getSchedulesDir } = await import("./server/schedules/storage");
     bootstrap();
-    console.log(`[instrumentation] Schedules dir: ${getSchedulesDir()}`);
+    bootstrapped = true;
+    logger.info({ dir: getSchedulesDir() }, "Schedules bootstrap completed");
+    installShutdownHandlers();
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    console.error(`[instrumentation] Failed to bootstrap schedules: ${message}`);
+    logger.error(
+      { err: err instanceof Error ? err.message : String(err) },
+      "Failed to bootstrap schedules",
+    );
   }
+}
+
+/**
+ * Cablea SIGTERM/SIGINT al shutdown del scheduler con drain acotado (A18).
+ *
+ * Al recibir la señal: se detienen los crons (no hay nuevos ticks), se espera
+ * a que los ticks en vuelo terminen (tope SHUTDOWN_DRAIN_MS) y se termina el
+ * proceso. Un export en curso tiene hasta 30s para terminar limpiamente;
+ * pasado ese tiempo se termina igualmente (el drain está acotado a propósito).
+ *
+ * Solo se instala tras un bootstrap exitoso: con SCHEDULER_DISABLED=1 o si el
+ * bootstrap falla, prevalece el manejo de señales por defecto de la plataforma.
+ */
+function installShutdownHandlers(): void {
+  if (shutdownHandlersInstalled) {
+    return;
+  }
+  shutdownHandlersInstalled = true;
+
+  const handleSignal = (signal: string): void => {
+    void (async () => {
+      const { logger } = await import("@/server/utils/logger");
+      logger.info({ signal }, "Shutdown signal received; draining schedules");
+      try {
+        const { shutdown } = await import("./server/schedules/scheduler-engine");
+        await shutdown(SHUTDOWN_DRAIN_MS);
+        logger.info("Schedule drain completed");
+      } catch (err) {
+        logger.error(
+          { err: err instanceof Error ? err.message : String(err) },
+          "Error during shutdown drain",
+        );
+      }
+      process.exit(0);
+    })();
+  };
+
+  process.once("SIGTERM", () => handleSignal("SIGTERM"));
+  process.once("SIGINT", () => handleSignal("SIGINT"));
 }

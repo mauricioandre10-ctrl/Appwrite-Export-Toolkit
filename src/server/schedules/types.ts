@@ -47,7 +47,6 @@ export const scheduleSchema = z.object({
   lastRunAt: z.string().optional(),
   lastRunStatus: scheduleRunStatusSchema.optional(),
   lastRunJobId: z.string().optional(),
-  nextRunAt: z.string().optional(),
   history: z.array(scheduleRunSchema).max(50).default([]),
 });
 /** Un backup programado completo con su configuración, estado y historial de ejecuciones. */
@@ -79,7 +78,10 @@ export const schedulePatchSchema = z
 /** Campos actualizables de un backup programado (todos opcionales). */
 export type SchedulePatch = z.infer<typeof schedulePatchSchema>;
 
-/** Vista resumida de un backup programado sin el historial de ejecuciones. */
+/**
+ * Vista resumida de un backup programado sin el historial de ejecuciones.
+ * `nextRunAt` NO se persiste: la UI lo recalcula en vivo con getNextRun.
+ */
 export type ScheduleSummary = Pick<
   Schedule,
   | "id"
@@ -94,7 +96,6 @@ export type ScheduleSummary = Pick<
   | "lastRunAt"
   | "lastRunStatus"
   | "lastRunJobId"
-  | "nextRunAt"
 >;
 
 /** Cantidad máxima de registros de ejecución que se conservan en el historial de un schedule. */

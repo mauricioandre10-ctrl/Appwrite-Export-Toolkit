@@ -1,6 +1,7 @@
 /**
  * Tests para el scheduler-engine — verifica el registro y desregistro de schedules,
- * el cálculo de la próxima ejecución y la validación de expresiones cron inválidas.
+ * el cálculo de la próxima ejecución, el estado para /api/health (A18) y la
+ * validación de expresiones cron inválidas.
  */
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { mkdtempSync, rmSync, existsSync } from "node:fs";
@@ -17,7 +18,9 @@ describe("scheduler-engine", () => {
     process.env.BACKUP_OUTPUT_DIR = tempDir;
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    const { shutdown } = await import("./scheduler-engine");
+    await shutdown(1_000);
     if (originalEnv === undefined) {
       delete process.env.BACKUP_OUTPUT_DIR;
     } else {
@@ -31,7 +34,7 @@ describe("scheduler-engine", () => {
   it("registers and unregisters a schedule", async () => {
     const { resetSchedulesDirCache, createSchedule, deleteSchedule } = await import("./storage");
     resetSchedulesDirCache();
-    const { register, unregister, isRegistered, shutdown } = await import("./scheduler-engine");
+    const { register, unregister, isRegistered } = await import("./scheduler-engine");
 
     const created = createSchedule({
       name: "Test",
@@ -48,7 +51,35 @@ describe("scheduler-engine", () => {
     expect(isRegistered(created.id)).toBe(false);
 
     deleteSchedule(created.id);
-    shutdown();
+  });
+
+  it("exposes scheduler status for /api/health (A18)", async () => {
+    const { resetSchedulesDirCache, createSchedule } = await import("./storage");
+    resetSchedulesDirCache();
+    const { register, getSchedulerStatus } = await import("./scheduler-engine");
+
+    const created = createSchedule({
+      name: "Health",
+      cronExpression: "0 0 * * *",
+      timezone: "UTC",
+      module: "all",
+      target: "source",
+      enabled: true,
+    });
+    createSchedule({
+      name: "Disabled",
+      cronExpression: "0 12 * * *",
+      timezone: "UTC",
+      module: "all",
+      target: "source",
+      enabled: false,
+    });
+
+    expect(register(created)).toBe(true);
+
+    const status = getSchedulerStatus();
+    expect(status.registered).toBe(1);
+    expect(status.total).toBe(2);
   });
 
   it("computes next run in the future", async () => {
@@ -76,7 +107,7 @@ describe("scheduler-engine", () => {
   it("rejects invalid cron expressions gracefully", async () => {
     const { resetSchedulesDirCache } = await import("./storage");
     resetSchedulesDirCache();
-    const { register, isRegistered, shutdown } = await import("./scheduler-engine");
+    const { register, isRegistered } = await import("./scheduler-engine");
 
     const ok = register({
       id: "sch_invalid",
@@ -93,6 +124,5 @@ describe("scheduler-engine", () => {
 
     expect(ok).toBe(false);
     expect(isRegistered("sch_invalid")).toBe(false);
-    shutdown();
   });
 });

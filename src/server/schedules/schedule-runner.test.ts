@@ -15,6 +15,7 @@ const {
   createJobMock,
   updateJobMock,
   completeJobMock,
+  cleanupOldJobsMock,
   loadAppwriteConfigMock,
   loadTargetConfigMock,
 } = vi.hoisted(() => ({
@@ -24,6 +25,7 @@ const {
   createJobMock: vi.fn(async () => undefined),
   updateJobMock: vi.fn(async () => undefined),
   completeJobMock: vi.fn(async () => undefined),
+  cleanupOldJobsMock: vi.fn(async () => 0),
   loadAppwriteConfigMock: vi.fn(() => ({ endpoint: "https://src", projectId: "src" })),
   loadTargetConfigMock: vi.fn(() => ({ endpoint: "https://tgt", projectId: "tgt" })),
 }));
@@ -42,6 +44,7 @@ vi.mock("@/server/import/progress-store", () => ({
   createJob: createJobMock,
   updateJob: updateJobMock,
   completeJob: completeJobMock,
+  cleanupOldJobs: cleanupOldJobsMock,
 }));
 
 vi.mock("@/server/appwrite/config", () => ({
@@ -64,6 +67,7 @@ describe("schedule-runner", () => {
     createJobMock.mockClear();
     updateJobMock.mockClear();
     completeJobMock.mockClear();
+    cleanupOldJobsMock.mockClear();
   });
 
   afterEach(() => {
@@ -225,5 +229,74 @@ describe("schedule-runner", () => {
     expect(result.success).toBe(true);
     expect(loadTargetConfigMock).toHaveBeenCalled();
     expect(loadAppwriteConfigMock).not.toHaveBeenCalled();
+  });
+
+  it("marks the run as failed when the export summary status is 'failed' (C1-consumidor)", async () => {
+    const { id, getSchedule } = await setupSchedule("Partial fail");
+    const summary = {
+      backupId: "bkp_partial",
+      modules: ["project", "auth"],
+      status: "failed",
+      warnings: ["Module auth failed: boom"],
+    };
+    exportBackupMock.mockResolvedValueOnce(summary);
+
+    const { runScheduledExport } = await import("./schedule-runner");
+    const result = await runScheduledExport(
+      {
+        id,
+        name: "Partial fail",
+        cronExpression: "0 0 * * *",
+        timezone: "UTC",
+        module: "all",
+        target: "source",
+        enabled: true,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        history: [],
+      },
+      "scheduled",
+    );
+
+    // El run NO es un éxito aunque exportBackup no lanzara.
+    expect(result.success).toBe(false);
+    expect(result.errorMessage).toBeDefined();
+    expect(result.summary).toBe(summary);
+
+    const fetched = getSchedule(id);
+    expect(fetched?.history[0]?.status).toBe("failed");
+    expect(fetched?.history[0]?.errorMessage).toBe(result.errorMessage);
+
+    // El job queda marcado failed conservando el summary para diagnóstico.
+    expect(completeJobMock).toHaveBeenCalledWith(
+      result.jobId,
+      summary,
+      expect.stringContaining("failed"),
+    );
+  });
+
+  it("marks the run as successful when the summary status is 'complete'", async () => {
+    const { id } = await setupSchedule("Complete ok");
+    exportBackupMock.mockResolvedValueOnce({ backupId: "bkp_ok", modules: ["project"], status: "complete" });
+
+    const { runScheduledExport } = await import("./schedule-runner");
+    const result = await runScheduledExport(
+      {
+        id,
+        name: "Complete ok",
+        cronExpression: "0 0 * * *",
+        timezone: "UTC",
+        module: "all",
+        target: "source",
+        enabled: true,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        history: [],
+      },
+      "scheduled",
+    );
+
+    expect(result.success).toBe(true);
+    expect(completeJobMock).toHaveBeenCalledWith(result.jobId, expect.objectContaining({ backupId: "bkp_ok" }));
   });
 });

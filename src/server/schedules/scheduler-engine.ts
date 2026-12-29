@@ -1,15 +1,18 @@
 import { Cron } from "croner";
 
 import { logger } from "../utils/logger";
+import { cleanupOldJobs } from "../import/progress-store";
 import { acquireLock, releaseLock } from "./lock";
-import {
-  getSchedule,
-  listSchedules,
-  setNextRun,
-} from "./storage";
+import { getSchedule, listSchedules } from "./storage";
 import type { Schedule } from "./types";
 
 const jobs = new Map<string, Cron>();
+
+/** Ticks en vuelo (promesas), para el drain del shutdown (ver A18). */
+const inflightTicks = new Set<Promise<void>>();
+
+/** Tope por defecto del drain al apagar (ver A18). */
+const SHUTDOWN_DRAIN_MS = 30_000;
 
 function computeNextRun(schedule: Schedule): string | undefined {
   try {
@@ -31,7 +34,8 @@ function computeNextRun(schedule: Schedule): string | undefined {
 //    y ejecutamos la exportación programada. El import es lazy para
 //    no cargar módulos innecesariamente al arrancar el servidor.
 // 3) En el finally, siempre liberamos el lock sin importar si hubo
-//    éxito o error, para que el próximo tick pueda ejecutarse.
+//    éxito o error, para que el próximo tick pueda ejecutarse, y
+//    encolamos la limpieza de jobs viejos (ver A18).
 async function handleTick(schedule: Schedule): Promise<void> {
   if (!acquireLock(schedule.id)) {
     logger.info({ id: schedule.id, name: schedule.name }, "Schedule skipped (already running)");
@@ -53,6 +57,10 @@ async function handleTick(schedule: Schedule): Promise<void> {
     );
   } finally {
     releaseLock(schedule.id);
+    // A18: acotar el crecimiento de .jobs/ al final de cada tick.
+    void cleanupOldJobs().catch((err: unknown) => {
+      logger.warn({ err: err instanceof Error ? err.message : String(err) }, "cleanupOldJobs failed");
+    });
   }
 }
 
@@ -65,11 +73,15 @@ function makeCron(schedule: Schedule): Cron {
       protect: true,
     },
     () => {
-      handleTick(schedule).catch((err) => {
+      const tick = handleTick(schedule).catch((err) => {
         logger.error(
           { id: schedule.id, err: err instanceof Error ? err.message : String(err) },
           "Unhandled schedule tick error",
         );
+      });
+      inflightTicks.add(tick);
+      void tick.finally(() => {
+        inflightTicks.delete(tick);
       });
     },
   );
@@ -78,8 +90,8 @@ function makeCron(schedule: Schedule): Cron {
 /**
  * Registra un schedule en el motor de cron.
  *
- * Si ya existía un job con el mismo ID, se detiene primero. Calcula la
- * próxima ejecución y la almacena para que pueda consultarse después.
+ * Si ya existía un job con el mismo ID, se detiene primero. La próxima
+ * ejecución NO se persiste: la UI la recalcula en vivo con {@link getNextRun}.
  *
  * @param schedule - El schedule a registrar con su expresión cron y timezone.
  * @returns `true` si se registró correctamente, `false` si la expresión cron es inválida.
@@ -92,10 +104,8 @@ export function register(schedule: Schedule): boolean {
   try {
     const cron = makeCron(schedule);
     jobs.set(schedule.id, cron);
-    const nextRunAt = computeNextRun(schedule);
-    setNextRun(schedule.id, nextRunAt);
     logger.info(
-      { id: schedule.id, name: schedule.name, cron: schedule.cronExpression, timezone: schedule.timezone, nextRunAt },
+      { id: schedule.id, name: schedule.name, cron: schedule.cronExpression, timezone: schedule.timezone },
       "Schedule registered",
     );
     return true;
@@ -111,8 +121,7 @@ export function register(schedule: Schedule): boolean {
 /**
  * Desregistra un schedule y detiene su job de cron asociado.
  *
- * Limpia el mapa interno de jobs y borra la fecha de próxima ejecución
- * almacenada para ese ID.
+ * Limpia el mapa interno de jobs.
  *
  * @param id - El identificador del schedule a desregistrar.
  * @returns `true` si se encontró y detuvo el job, `false` si no existía.
@@ -122,7 +131,6 @@ export function unregister(id: string): boolean {
   if (cron === undefined) return false;
   cron.stop();
   jobs.delete(id);
-  setNextRun(id, undefined);
   logger.info({ id }, "Schedule unregistered");
   return true;
 }
@@ -203,26 +211,45 @@ export function refreshAfterPatch(id: string): void {
 }
 
 /**
- * Detiene todos los jobs de cron activos y limpia el mapa interno.
+ * Estado del scheduler para /api/health (ver A18).
  *
- * Se llama durante el apagado ordenado del servidor para evitar
- * ejecuciones pendientes.
+ * @returns `{ registered, total }`: cuántos schedules tienen cron activo y
+ *   el total de schedules persistidos (incluidos los deshabilitados).
  */
-export function shutdown(): void {
+export function getSchedulerStatus(): { registered: number; total: number } {
+  return { registered: jobs.size, total: listSchedules().length };
+}
+
+/**
+ * Detiene todos los jobs de cron activos, espera el drain de los ticks en
+ * vuelo (acotado, por defecto ~30s) y limpia el mapa interno.
+ *
+ * Se llama durante el apagado ordenado del servidor (SIGTERM/SIGINT cableados
+ * en instrumentation.ts) para no cortar un export a mitad. Si el drain excede
+ * el timeout, se loguea un warning y se continúa (el proceso finalizará de
+ * todas formas).
+ *
+ * @param drainTimeoutMs - Tope del drain en milisegundos.
+ */
+export async function shutdown(drainTimeoutMs: number = SHUTDOWN_DRAIN_MS): Promise<void> {
   jobs.forEach((cron, id) => {
     cron.stop();
     logger.info({ id }, "Schedule stopped (shutdown)");
   });
   jobs.clear();
-}
 
-/**
- * Lista todos los jobs de cron registrados con su estado de ejecución.
- *
- * Función de utilidad para debugging. No usar en producción.
- *
- * @returns Un array con el ID de cada schedule y si está ejecutándose actualmente.
- */
-export function _debugList(): Array<{ id: string; isRunning: boolean }> {
-  return Array.from(jobs.entries()).map(([id, cron]) => ({ id, isRunning: cron.isRunning() }));
+  if (inflightTicks.size === 0) return;
+
+  logger.info({ inflight: inflightTicks.size }, "Waiting for in-flight schedule runs to drain");
+  const timeout = new Promise<"timeout">((resolve) => {
+    const timer = setTimeout(() => resolve("timeout"), drainTimeoutMs);
+    timer.unref?.();
+  });
+  const result = await Promise.race([
+    Promise.allSettled(Array.from(inflightTicks)).then(() => "drained" as const),
+    timeout,
+  ]);
+  if (result === "timeout") {
+    logger.warn({ inflight: inflightTicks.size }, "Shutdown drain timed out; exiting anyway");
+  }
 }

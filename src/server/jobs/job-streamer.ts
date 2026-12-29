@@ -2,7 +2,8 @@ import { exportBackup, parseExportSelection } from "../exporters/export-orchestr
 import { importBackup, parseImportSelection } from "../import/import-orchestrator";
 import { createAppwriteServices } from "../appwrite/client";
 import { loadAppwriteConfig, loadTargetConfig } from "../appwrite/config";
-import { completeJob, getJob, updateJob, type JobProgress } from "../import/progress-store";
+import { cleanupOldJobs, completeJob, getJob, updateJob, type JobProgress } from "../import/progress-store";
+import { logger } from "../utils/logger";
 
 /** Evento emitido durante el streaming de un job, incluyendo progreso, finalización o error. */
 export type StreamEvent =
@@ -14,69 +15,89 @@ export type StreamEvent =
 export type Emitter = (event: StreamEvent["event"], data: StreamEvent["data"]) => void;
 
 const POLL_INTERVAL_MS = 500;
-const PROGRESS_POLL_TIMEOUT_MS = 30 * 60 * 1000;
 
 /**
- * In-process set of jobIds that this streamer instance is currently executing.
- * Used to break ties when multiple SSE subscribers open at the exact same time
- * for a status="pending" job (e.g., user double-clicks "Ejecutar ahora"). The
- * first subscriber to enter the function claims the jobId; any concurrent
- * subscriber sees the jobId in this set and falls back to observability.
- *
- * The schedules path doesn't need this guard: the runner pre-marks the job
- * with status="running" BEFORE returning 202 to the client, so subscribers
- * always see status="running" and never reach the "pending" branch.
+ * Si un job sigue "pending" más de este tiempo desde que se abrió el stream,
+ * se asume que nadie lo va a ejecutar y se emite un error (ver A4: el GET
+ * solo observa; la ejecución la dispara el POST).
  */
-const executingJobs = new Set<string>();
+const PENDING_START_TIMEOUT_MS = 15_000;
 
 /**
- * Streams a job's progress to the SSE client. The function is idempotent: opening
- * the stream for a job that is already being executed by another process (e.g., the
- * schedule runner) will NOT start a new export. It will only poll the job file and
- * forward progress + terminal events to the subscriber.
- *
- * Behaviour by job status:
- *  - "pending": the stream route is the executor (e.g., POST /api/export). The job
- *    is atomically transitioned to "running" and the export is started.
- *  - "running": another process is executing the job. We poll the job file and
- *    forward progress events until the status becomes terminal.
- *  - "completed": emit a final "complete" event with the redirectUrl and stop.
- *  - "failed": emit a final "error-event" with the error and stop.
+ * Timeout de observación por INACTIVIDAD (ver M16): si no hay ningún cambio
+ * de progreso (percent/phase/module/status) en este tiempo, se da por
+ * muerto al job. Se reinicia con cada cambio relevante.
  */
+const INACTIVITY_TIMEOUT_MS = 30 * 60 * 1000;
+
+/** Tope amplio absoluto de la observación, aunque haya actividad (ver M16). */
+const OBSERVE_HARD_TIMEOUT_MS = 6 * 60 * 60 * 1000;
+
+/** Opciones internas de observación (principales para tests). */
+export type StreamOptions = {
+  pollIntervalMs?: number;
+  pendingStartTimeoutMs?: number;
+  inactivityTimeoutMs?: number;
+  hardTimeoutMs?: number;
+};
+
+type ResolvedStreamOptions = {
+  pollIntervalMs: number;
+  pendingStartTimeoutMs: number;
+  inactivityTimeoutMs: number;
+  hardTimeoutMs: number;
+};
+
+function resolveOptions(options: StreamOptions): ResolvedStreamOptions {
+  return {
+    pollIntervalMs: options.pollIntervalMs ?? POLL_INTERVAL_MS,
+    pendingStartTimeoutMs: options.pendingStartTimeoutMs ?? PENDING_START_TIMEOUT_MS,
+    inactivityTimeoutMs: options.inactivityTimeoutMs ?? INACTIVITY_TIMEOUT_MS,
+    hardTimeoutMs: options.hardTimeoutMs ?? OBSERVE_HARD_TIMEOUT_MS,
+  };
+}
 
 /**
- * Maneja el streaming del progreso de un job hacia el cliente SSE.
- * Decide si ejecutar, observar o emitir el resultado final según el estado del job.
+ * Lee el estado global del export del summary (contrato FIX-A, C1a:
+ * `status: "complete" | "partial" | "failed"`).
+ *
+ * Narrowing defensivo: el campo puede no existir todavía en el tipo
+ * `BackupExportSummary` de esta rama, así que se accede desde `unknown`
+ * para que el typecheck funcione con o sin el campo (C1-consumidor).
+ */
+function readExportStatus(summary: unknown): "complete" | "partial" | "failed" | undefined {
+  if (typeof summary !== "object" || summary === null) return undefined;
+  const status = (summary as { status?: unknown }).status;
+  return status === "complete" || status === "partial" || status === "failed" ? status : undefined;
+}
+
+/**
+ * Stream OBSERVE-ONLY del progreso de un job hacia el cliente SSE.
+ *
+ * Este GET NUNCA ejecuta el job (ver A4): la ejecución la disparan
+ * POST /api/export y POST /api/import (fire-and-forget con
+ * {@link startJobExecution}). Aquí solo se lee el archivo del job:
+ *
+ *  - "pending": se espera a que el ejecutor lo marque "running"; si no
+ *    arranca en `pendingStartTimeoutMs`, se emite "job never started".
+ *  - "running": se pollea el archivo y se reenvían los eventos de progreso
+ *    hasta el estado terminal.
+ *  - "completed": emite un "complete" final con la redirectUrl y termina.
+ *  - "failed": emite un "error-event" final con el error y termina.
  *
  * @param jobId - Identificador único del job a procesar.
  * @param initialJob - Estado inicial del job al momento de abrir el stream.
  * @param emit - Función emisora para enviar eventos SSE al cliente.
+ * @param options - Overrides de timeouts/polling (tests).
  * @returns Promesa que se resuelve cuando el job termina o el stream se cierra.
  */
 export async function streamJob(
   jobId: string,
   initialJob: JobProgress,
   emit: Emitter,
+  options: StreamOptions = {},
 ): Promise<void> {
-  if (initialJob.status === "pending") {
-    if (executingJobs.has(jobId)) {
-      // Another streamer in this process is already executing. Observe.
-      await observeJob(jobId, initialJob, emit);
-      return;
-    }
-    executingJobs.add(jobId);
-    try {
-      await executeJob(jobId, initialJob, emit);
-    } finally {
-      executingJobs.delete(jobId);
-    }
-    return;
-  }
-
-  if (initialJob.status === "running") {
-    await observeJob(jobId, initialJob, emit);
-    return;
-  }
+  const opts = resolveOptions(options);
 
   if (initialJob.status === "completed") {
     emitCompleteFromResult(jobId, initialJob, emit);
@@ -88,49 +109,142 @@ export async function streamJob(
     return;
   }
 
+  // "pending" y "running" comparten el mismo bucle de observación: el job
+  // nunca se ejecuta desde aquí (A4).
+  if (initialJob.status === "pending" || initialJob.status === "running") {
+    await observeJob(jobId, initialJob, emit, opts);
+    return;
+  }
+
   // Unknown / future status. Surface as an error so the client doesn't hang.
   emit("error-event", { jobId, error: `Unknown job status: ${String(initialJob.status)}` });
 }
 
-async function executeJob(jobId: string, job: JobProgress, emit: Emitter): Promise<void> {
-  // Mark as running so any other concurrent subscriber will observe instead of execute.
-  await updateJob(jobId, { status: "running" });
-
-  if (job.type === "export") {
-    await runExportInStream(jobId, job.module || "all", emit);
-  } else {
-    await runImportInStream(jobId, job.module || "all", job.result as string | undefined, emit);
-  }
+/**
+ * Fire-and-forget: dispara la ejecución server-side de un job creado por
+ * POST /api/export o POST /api/import (ver A4). El progreso se persiste en
+ * el archivo del job (los orquestadores llaman updateJob); el GET SSE solo
+ * observa. Los errores se loguean — completeJob ya garantizó el estado
+ * terminal (nunca jobs zombie "running").
+ *
+ * @param job - Job recién creado (status "pending").
+ */
+export function startJobExecution(job: JobProgress): void {
+  void runJobExecution(job).catch((err) => {
+    logger.error(
+      { jobId: job.jobId, err: err instanceof Error ? err.message : String(err) },
+      "Background job execution failed",
+    );
+  });
 }
 
 /**
- * Observa un job en ejecución leyendo periódicamente su archivo JSON y emitiendo
- * eventos de progreso al cliente SSE. Se utiliza cuando el job ya está siendo
- * procesado por otro proceso (por ejemplo, el programador de schedules) o por
- * otro subscriber concurrente.
+ * Ejecuta un job (export o import) de principio a fin y escribe su estado
+ * terminal en el progress-store.
  *
- * La función implementa un bucle de polling con intervalo de POLL_INTERVAL_MS (500ms).
- * Mantiene un objeto `lastEmitted` para deduplicar: solo emite un evento "progress"
- * cuando percent, phase, module o status cambian respecto al último emitido, lo que
- * reduce el consumo de ancho de banda en SSE.
+ * A12: cualquier excepción pasa por completeJob(jobId, undefined, msg)
+ * antes de relanzarse — nunca quedan jobs zombie en "running".
  *
- * El bucle termina cuando el status del job deja de ser "running" o "pending":
- * - Si es "completed": emite un evento "complete" con la URL de redirección.
- * - Si es "failed": emite un evento "error-event" con el mensaje de error.
+ * @param job - Job a ejecutar (debe estar "pending"; si ya cambió de estado,
+ *   la ejecución se omite para no duplicar).
+ * @throws Relanza el error original tras marcar el job como failed.
+ */
+export async function runJobExecution(job: JobProgress): Promise<void> {
+  // No re-ejecutar un job que ya no está pending (doble llamada, carrera).
+  const current = await getJob(job.jobId);
+  if (current !== undefined && current.status !== "pending") {
+    return;
+  }
+
+  try {
+    await updateJob(job.jobId, { status: "running" });
+
+    if (job.type === "export") {
+      await runExportExecution(job.jobId, job.module || "all");
+    } else {
+      await runImportExecution(job.jobId, job.module || "all", job.result as string | undefined);
+    }
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    await completeJob(job.jobId, undefined, message).catch(() => {});
+    throw err;
+  } finally {
+    // A18: acotar el crecimiento de .jobs/ al final de cada run.
+    void cleanupOldJobs().catch(() => {});
+  }
+}
+
+async function runExportExecution(jobId: string, moduleParam: string): Promise<void> {
+  const config = loadAppwriteConfig();
+  const services = createAppwriteServices(config);
+  const selection = parseExportSelection(moduleParam);
+
+  // El orquestador persiste el progreso vía updateJob(jobId, …); aquí no
+  // hace falta un emitter SSE (el GET observa el archivo del job).
+  const result = await exportBackup({
+    selection,
+    config,
+    services,
+    jobId,
+  });
+
+  // C1-consumidor: un export con módulos fallidos NO se completa con éxito.
+  if (readExportStatus(result) === "failed") {
+    await completeJob(jobId, result, "Export failed: one or more modules failed");
+    return;
+  }
+
+  await completeJob(jobId, result);
+}
+
+async function runImportExecution(jobId: string, moduleParam: string, backupId: string | undefined): Promise<void> {
+  if (!backupId) {
+    throw new Error("No se encontro backupId en el job");
+  }
+
+  const config = loadTargetConfig();
+  const services = createAppwriteServices(config);
+  const selection = parseImportSelection(moduleParam);
+
+  const result = await importBackup({
+    selection,
+    config,
+    services,
+    backupPath: backupId,
+    jobId,
+  });
+
+  await completeJob(jobId, result);
+}
+
+/**
+ * Observa un job leyendo periódicamente su archivo JSON y emitiendo eventos
+ * de progreso al cliente SSE. El job SIEMPRE es ejecutado por otro camino
+ * (POST fire-and-forget o el schedule-runner); este bucle nunca lo arranca.
+ *
+ * El bucle termina cuando el status del job deja de ser "running"/"pending":
+ * - "completed": emite "complete" con la URL de redirección.
+ * - "failed": emite "error-event" con el mensaje de error.
  * - Cualquier otro estado inesperado también se reporta como error.
  *
- * Lanza un error si el archivo del job desaparece durante la ejecución o si el
- * polling excede el timeout de PROGRESS_POLL_TIMEOUT_MS (30 minutos).
+ * Tiempos de cierre (ver M16):
+ * - pending sin arrancar > pendingStartTimeoutMs → "job never started".
+ * - running sin ningún cambio de progreso > inactivityTimeoutMs → timeout.
+ * - running > hardTimeoutMs desde el inicio → tope amplio absoluto.
+ *
+ * Lanza un error si el archivo del job desaparece durante la ejecución.
  *
  * @param jobId - Identificador del job a observar.
  * @param startJob - Estado inicial del job al momento de iniciar la observación.
  * @param emit - Función emisora para enviar eventos SSE al cliente.
+ * @param opts - Tiempos resueltos de polling/timeout.
  * @returns Promesa que se resuelve cuando el job alcanza un estado terminal.
  */
 async function observeJob(
   jobId: string,
   startJob: JobProgress,
   emit: Emitter,
+  opts: ResolvedStreamOptions,
 ): Promise<void> {
   const lastEmitted = {
     percent: startJob.percent,
@@ -141,21 +255,39 @@ async function observeJob(
   emitProgressFromJob(jobId, startJob, emit, lastEmitted);
 
   const startedAt = Date.now();
+  let lastChangeAt = Date.now();
   let current: JobProgress = startJob;
 
   while (current.status === "running" || current.status === "pending") {
-    if (Date.now() - startedAt > PROGRESS_POLL_TIMEOUT_MS) {
-      emit("error-event", { jobId, error: "Job progress polling timed out" });
+    const now = Date.now();
+
+    if (current.status === "pending" && now - startedAt > opts.pendingStartTimeoutMs) {
+      // A4: nadie ejecutó el job; el POST debió haberlo disparado.
+      emit("error-event", { jobId, error: "job never started" });
       return;
     }
-    await new Promise((r) => setTimeout(r, POLL_INTERVAL_MS));
+
+    if (current.status === "running") {
+      if (now - lastChangeAt > opts.inactivityTimeoutMs) {
+        emit("error-event", { jobId, error: "Job progress polling timed out (no activity)" });
+        return;
+      }
+      if (now - startedAt > opts.hardTimeoutMs) {
+        emit("error-event", { jobId, error: "Job observation exceeded maximum duration" });
+        return;
+      }
+    }
+
+    await new Promise((r) => setTimeout(r, opts.pollIntervalMs));
     const fresh = await getJob(jobId);
     if (fresh === undefined) {
       emit("error-event", { jobId, error: "Job file disappeared during execution" });
       return;
     }
     current = fresh;
-    emitProgressFromJob(jobId, current, emit, lastEmitted);
+    if (emitProgressFromJob(jobId, current, emit, lastEmitted)) {
+      lastChangeAt = Date.now();
+    }
   }
 
   if (current.status === "completed") {
@@ -181,27 +313,28 @@ async function observeJob(
  * @param emit - Función emisora para enviar eventos SSE.
  * @param lastEmitted - Objeto mutable que rastrea los valores del último evento emitido.
  *                      Se actualiza in-place cuando hay un cambio.
- * @returns void — no retorna valor. Si no hay cambios, no emite nada.
+ * @returns true si se emitió un evento (hubo cambio), false si no.
  */
 function emitProgressFromJob(
   jobId: string,
   job: JobProgress,
   emit: Emitter,
   lastEmitted: { percent: number; phase: string; module: string; status: string },
-): void {
+): boolean {
   if (
     job.percent === lastEmitted.percent &&
     job.phase === lastEmitted.phase &&
     job.module === lastEmitted.module &&
     job.status === lastEmitted.status
   ) {
-    return;
+    return false;
   }
   lastEmitted.percent = job.percent;
   lastEmitted.phase = job.phase;
   lastEmitted.module = job.module;
   lastEmitted.status = job.status;
   emit("progress", { jobId, percent: job.percent, phase: job.phase, module: job.module, detail: job.detail });
+  return true;
 }
 
 /**
@@ -247,107 +380,4 @@ function emitCompleteFromResult(jobId: string, job: JobProgress, emit: Emitter):
 function emitErrorFromJob(jobId: string, job: JobProgress, emit: Emitter): void {
   const error = job.error ?? job.detail ?? "Unknown error";
   emit("error-event", { jobId, error });
-}
-
-/**
- * Ejecuta el ciclo completo de exportación dentro del contexto de streaming SSE.
- * Carga la configuración de Appwrite, crea los servicios necesarios, parsea la
- * selección de módulos y ejecuta exportBackup con un callback de progreso que
- * emite eventos "progress" al cliente en cada actualización.
- *
- * Al finalizar, registra el resultado en el progress-store con completeJob y
- * emite un evento "complete" con la URL de redirección que incluye el backupId
- * y el módulo exportado.
- *
- * El progreso se emite en dos fases: primero un evento inicial de "preparando"
- * al 0%, y luego los eventos del exportBackup que van desde el % calculado por
- * módulo hasta el 95% (checksums). El 100% se registra internamente en
- * completeJob pero no se emite como evento SSE.
- *
- * @param jobId - Identificador del job de exportación.
- * @param moduleParam - Nombre del módulo a exportar o "all" para todos.
- * @param emit - Función emisora para enviar eventos SSE al cliente.
- * @returns Promesa que se resuelve cuando la exportación completa termina.
- * @throws Si exportBackup lanza un error no capturado (errores de red, disk, etc.).
- */
-async function runExportInStream(jobId: string, moduleParam: string, emit: Emitter): Promise<void> {
-  emit("progress", { jobId, percent: 0, phase: "preparando", module: "", detail: "Cargando configuracion" });
-
-  const config = loadAppwriteConfig();
-  const services = createAppwriteServices(config);
-  const selection = parseExportSelection(moduleParam);
-
-  const result = await exportBackup({
-    selection,
-    config,
-    services,
-    jobId,
-    onProgress: (percent, phase, module) => {
-      emit("progress", { jobId, percent, phase, module, detail: "" });
-    },
-  });
-
-  await completeJob(jobId, result);
-
-  emit("complete", {
-    jobId,
-    status: "completed",
-    redirectUrl: `/?exported=${encodeURIComponent(result.backupId)}&exportModule=${encodeURIComponent(moduleParam)}`,
-  });
-}
-
-/**
- * Ejecuta el ciclo completo de importación dentro del contexto de streaming SSE.
- * Carga la configuración target de Appwrite, crea los servicios, parsea la
- * selección de módulos y ejecuta importBackup con un callback de progreso que
- * emite eventos "progress" al cliente.
- *
- * **Lanza un Error** si el parámetro `backupId` es undefined o vacío, ya que
- * no se puede ejecutar una importación sin saber qué backup restaurar.
- *
- * Al finalizar, registra el resultado en el progress-store con completeJob y
- * emite un evento "complete" con la URL de redirección que incluye el backupId,
- * el módulo importado, el estado de la importación y la pestaña de importación.
- *
- * @param jobId - Identificador del job de importación.
- * @param moduleParam - Nombre del módulo a importar o "all" para todos.
- * @param backupId - Identificador del backup a restaurar. Debe estar definido.
- * @param emit - Función emisora para enviar eventos SSE al cliente.
- * @returns Promesa que se resuelve cuando la importación completa termina.
- * @throws Error si backupId es undefined o cadena vacía.
- */
-async function runImportInStream(
-  jobId: string,
-  moduleParam: string,
-  backupId: string | undefined,
-  emit: Emitter,
-): Promise<void> {
-  emit("progress", { jobId, percent: 0, phase: "preparando", module: "", detail: "Cargando configuracion target" });
-
-  if (!backupId) {
-    throw new Error("No se encontro backupId en el job");
-  }
-
-  const config = loadTargetConfig();
-  const services = createAppwriteServices(config);
-  const selection = parseImportSelection(moduleParam);
-
-  const result = await importBackup({
-    selection,
-    config,
-    services,
-    backupPath: backupId,
-    jobId,
-    onProgress: (percent, phase, module) => {
-      emit("progress", { jobId, percent, phase, module, detail: "" });
-    },
-  });
-
-  await completeJob(jobId, result);
-
-  emit("complete", {
-    jobId,
-    status: "completed",
-    redirectUrl: `/?imported=${encodeURIComponent(backupId)}&importModule=${encodeURIComponent(moduleParam)}&importStatus=${result.status}&tab=import`,
-  });
 }
