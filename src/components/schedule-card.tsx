@@ -119,10 +119,14 @@ function getPhaseInfo(phase: string): { label: string; emoji: string } {
 
 const MODULE_LABELS: Record<string, { label: string; emoji: string }> = {
   all: { label: "Todos", emoji: "📦" },
-  auth: { label: "Auth", emoji: "👥" },
-  databases: { label: "Bases", emoji: "🗄️" },
+  auth: { label: "Auth (usuarios)", emoji: "👥" },
+  databases: { label: "Bases de datos", emoji: "🗄️" },
   storage: { label: "Storage", emoji: "💾" },
 };
+
+function moduleLabel(module: string): string {
+  return MODULE_LABELS[module]?.label ?? module;
+}
 
 function RunningTimer({ startedAt }: { startedAt: string }) {
   const [now, setNow] = useState(() => Date.now());
@@ -138,6 +142,10 @@ function RunningTimer({ startedAt }: { startedAt: string }) {
  * Subscribes to a job's SSE stream and reports progress up via callbacks. Isolated as a
  * child component with a `key` on the parent so the entire state (incl. EventSource)
  * is re-created when the jobId changes — no setState inside the effect body.
+ *
+ * Transport failures reconnect with exponential backoff (1s→16s, max 5 consecutive
+ * attempts): the stream is observe-only, so a blip no longer freezes the progress bar
+ * forever. Terminal events (complete / error-event) and unmount stop everything.
  */
 function LiveProgressReader({
   jobId,
@@ -151,38 +159,77 @@ function LiveProgressReader({
   onError: (error: string) => void;
 }) {
   useEffect(() => {
-    const es = new EventSource(`/api/jobs/${jobId}/stream`);
+    let cancelled = false;
+    let es: EventSource | null = null;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    let attempts = 0;
+    const maxAttempts = 5;
 
-    es.addEventListener("progress", (e) => {
-      try {
-        onProgress(JSON.parse((e as MessageEvent).data) as LiveProgress);
-      } catch {
-        // ignore malformed payload
+    const closeSource = () => {
+      if (es !== null) {
+        es.close();
+        es = null;
       }
-    });
-
-    es.addEventListener("complete", () => {
-      es.close();
-      onComplete();
-    });
-
-    es.addEventListener("error-event", (e) => {
-      try {
-        const payload = JSON.parse((e as MessageEvent).data) as { error: string };
-        onError(payload.error);
-      } catch {
-        onError("Error desconocido");
-      }
-      es.close();
-    });
-
-    es.onerror = () => {
-      es.close();
     };
 
-    return () => {
-      es.close();
+    const stop = () => {
+      cancelled = true;
+      if (retryTimer !== null) {
+        clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+      closeSource();
     };
+
+    const connect = () => {
+      if (cancelled) return;
+      const source = new EventSource(`/api/jobs/${jobId}/stream`);
+      es = source;
+
+      source.onopen = () => {
+        attempts = 0;
+      };
+
+      source.addEventListener("progress", (e) => {
+        attempts = 0;
+        try {
+          onProgress(JSON.parse((e as MessageEvent).data) as LiveProgress);
+        } catch {
+          // ignore malformed payload
+        }
+      });
+
+      source.addEventListener("complete", () => {
+        stop();
+        onComplete();
+      });
+
+      source.addEventListener("error-event", (e) => {
+        try {
+          const payload = JSON.parse((e as MessageEvent).data) as { error: string };
+          onError(payload.error);
+        } catch {
+          onError("Error desconocido");
+        }
+        stop();
+      });
+
+      source.onerror = () => {
+        closeSource();
+        if (cancelled) return;
+        if (attempts >= maxAttempts) {
+          onError("Se perdió la conexión con el progreso y no se pudo restablecer");
+          return;
+        }
+        const delayMs = Math.min(1000 * 2 ** attempts, 16_000);
+        attempts += 1;
+        retryTimer = setTimeout(connect, delayMs);
+      };
+    };
+
+    connect();
+
+    return stop;
   }, [jobId, onProgress, onComplete, onError]);
 
   return null;
@@ -339,7 +386,7 @@ export function ScheduleCard({ schedule, onToggle, onEdit, onDelete, onRun, busy
                 <p className="text-sm font-semibold text-white">{phaseInfo.label}</p>
                 <p className="text-[11px] text-slate-500">
                   {liveProgress?.module && liveProgress.module !== "all"
-                    ? `· ${liveProgress.module}`
+                    ? `· ${moduleLabel(liveProgress.module)}`
                     : liveProgress?.module === "all"
                       ? "· todos los módulos"
                       : ""}

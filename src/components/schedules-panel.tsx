@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import { ScheduleCard, type ScheduleViewModel } from "./schedule-card";
 import { ScheduleFormDialog, type ScheduleFormValues } from "./schedule-form-dialog";
+import { toFriendlyApiError } from "@/components/api-error";
 
 function getCsrfHeaders(): Record<string, string> {
   if (typeof document === "undefined") return {};
@@ -41,8 +42,15 @@ type ApiSchedule = {
 
 type Feedback = { tone: "success" | "error"; message: string };
 
+/** Estado del programador según /api/health (ver A18): cron vivo vs schedules en disco. */
+type SchedulerHealth =
+  | { status: "unknown" }
+  | { status: "ok"; registered: number; total: number }
+  | { status: "unreachable" };
+
 const IDLE_POLL_MS = 10_000;
 const ACTIVE_POLL_MS = 2_000;
+const HEALTH_POLL_MS = 60_000;
 
 function toViewModel(s: ApiSchedule): ScheduleViewModel {
   return {
@@ -73,6 +81,8 @@ export function SchedulesPanel() {
   const [busyIds, setBusyIds] = useState<Set<string>>(new Set());
   const [togglingIds, setTogglingIds] = useState<Set<string>>(new Set());
   const [feedback, setFeedback] = useState<Feedback | null>(null);
+  const [health, setHealth] = useState<SchedulerHealth>({ status: "unknown" });
+  const [deleting, setDeleting] = useState<ScheduleViewModel | null>(null);
   const feedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const hasRunning = schedules.some((s) => s.lastRunStatus === "running");
@@ -81,8 +91,7 @@ export function SchedulesPanel() {
     try {
       const res = await fetch("/api/schedules", { credentials: "same-origin", cache: "no-store" });
       if (!res.ok) {
-        const txt = await res.text();
-        throw new Error(`HTTP ${res.status}: ${txt}`);
+        throw new Error(await toFriendlyApiError(res, "Error cargando schedules"));
       }
       const data = (await res.json()) as { schedules: ApiSchedule[] };
       setSchedules(data.schedules.map(toViewModel));
@@ -99,7 +108,11 @@ export function SchedulesPanel() {
     async function tick() {
       try {
         const res = await fetch("/api/schedules", { credentials: "same-origin", cache: "no-store" });
-        if (cancelled || !res.ok) return;
+        if (cancelled) return;
+        if (!res.ok) {
+          setError(await toFriendlyApiError(res, "Error cargando schedules"));
+          return;
+        }
         const data = (await res.json()) as { schedules: ApiSchedule[] };
         if (cancelled) return;
         setSchedules(data.schedules.map(toViewModel));
@@ -118,6 +131,43 @@ export function SchedulesPanel() {
       clearInterval(interval);
     };
   }, [hasRunning]);
+
+  // Salud del programador: polling independiente (60s). Si `registered` no coincide
+  // con los schedules en disco (o /api/health no responde), el motor de cron está
+  // muerto o desincronizado y los backups programados dejan de correr en silencio.
+  useEffect(() => {
+    let cancelled = false;
+    async function checkHealth() {
+      try {
+        const res = await fetch("/api/health", { credentials: "same-origin", cache: "no-store" });
+        if (cancelled) return;
+        if (!res.ok) {
+          setHealth({ status: "unreachable" });
+          return;
+        }
+        const data = (await res.json()) as {
+          ok?: boolean;
+          scheduler?: { registered?: number; total?: number };
+        };
+        if (cancelled) return;
+        const registered = data.scheduler?.registered;
+        const total = data.scheduler?.total;
+        if (data.ok !== true || typeof registered !== "number" || typeof total !== "number") {
+          setHealth({ status: "unreachable" });
+          return;
+        }
+        setHealth({ status: "ok", registered, total });
+      } catch {
+        if (!cancelled) setHealth({ status: "unreachable" });
+      }
+    }
+    void checkHealth();
+    const interval = setInterval(() => void checkHealth(), HEALTH_POLL_MS);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -157,8 +207,7 @@ export function SchedulesPanel() {
       body: JSON.stringify(values),
     });
     if (!res.ok) {
-      const txt = await res.text();
-      throw new Error(`HTTP ${res.status}: ${txt}`);
+      throw new Error(await toFriendlyApiError(res, "No se pudo crear el schedule."));
     }
     setDialogOpen(false);
     setEditing(null);
@@ -175,8 +224,7 @@ export function SchedulesPanel() {
       body: JSON.stringify(values),
     });
     if (!res.ok) {
-      const txt = await res.text();
-      throw new Error(`HTTP ${res.status}: ${txt}`);
+      throw new Error(await toFriendlyApiError(res, "No se pudo actualizar el schedule."));
     }
     setDialogOpen(false);
     setEditing(null);
@@ -194,8 +242,7 @@ export function SchedulesPanel() {
         body: JSON.stringify({ enabled }),
       });
       if (!res.ok) {
-        const txt = await res.text();
-        throw new Error(`HTTP ${res.status}: ${txt}`);
+        throw new Error(await toFriendlyApiError(res, "No se pudo cambiar el estado."));
       }
       showFeedback("success", enabled ? `Schedule "${schedule.name}" activado` : `Schedule "${schedule.name}" desactivado`, 3000);
       await loadSchedules();
@@ -207,9 +254,6 @@ export function SchedulesPanel() {
   }
 
   async function handleDelete(schedule: ScheduleViewModel) {
-    if (!window.confirm(`¿Eliminar schedule "${schedule.name}"? Esta acción no se puede deshacer.`)) {
-      return;
-    }
     setBusy(schedule.id, true);
     try {
       const res = await fetch(`/api/schedules/${encodeURIComponent(schedule.id)}`, {
@@ -218,12 +262,14 @@ export function SchedulesPanel() {
         credentials: "same-origin",
       });
       if (!res.ok) {
-        const txt = await res.text();
-        throw new Error(`HTTP ${res.status}: ${txt}`);
+        throw new Error(await toFriendlyApiError(res, "No se pudo eliminar el schedule."));
       }
+      setDeleting(null);
       showFeedback("success", `Schedule "${schedule.name}" eliminado`, 4000);
       await loadSchedules();
     } catch (err) {
+      // Cerramos el modal para que el banner de feedback (detrás del overlay) sea visible.
+      setDeleting(null);
       showFeedback("error", err instanceof Error ? err.message : "Error al eliminar", 8000);
     } finally {
       setBusy(schedule.id, false);
@@ -246,12 +292,11 @@ export function SchedulesPanel() {
         credentials: "same-origin",
       });
       if (res.status === 409) {
-        showFeedback("error", "El schedule ya está en ejecución", 5000);
+        showFeedback("error", `"${schedule.name}" ya tiene una ejecución en curso. Espera a que termine.`, 5000);
         return null;
       }
       if (!res.ok) {
-        const txt = await res.text();
-        throw new Error(`HTTP ${res.status}: ${txt}`);
+        throw new Error(await toFriendlyApiError(res, "No se pudo ejecutar el schedule."));
       }
       const data = (await res.json()) as { jobId?: string };
       triggeredJobId = data.jobId ?? null;
@@ -343,14 +388,22 @@ export function SchedulesPanel() {
               persisten en <code className="rounded bg-slate-800/60 px-1.5 py-0.5 font-mono text-xs">BACKUP_OUTPUT_DIR/.schedules</code>.
             </p>
           </div>
-          <button
-            type="button"
-            onClick={openCreate}
-            className="inline-flex items-center gap-2 self-start rounded-2xl border border-violet-300/40 bg-violet-300/15 px-5 py-3 text-sm font-bold text-violet-100 transition hover:bg-violet-300/25"
-          >
-            <span className="text-lg">+</span>
-            Nuevo schedule
-          </button>
+          <div className="flex items-center gap-3 self-start">
+            {!loading && health.status === "ok" && health.registered === schedules.length ? (
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-300/25 bg-emerald-300/10 px-3 py-1.5 text-[11px] font-bold text-emerald-200">
+                <span className="h-1.5 w-1.5 rounded-full bg-emerald-300" aria-hidden="true" />
+                Programador activo
+              </span>
+            ) : null}
+            <button
+              type="button"
+              onClick={openCreate}
+              className="inline-flex items-center gap-2 rounded-2xl border border-violet-300/40 bg-violet-300/15 px-5 py-3 text-sm font-bold text-violet-100 transition hover:bg-violet-300/25"
+            >
+              <span className="text-lg">+</span>
+              Nuevo schedule
+            </button>
+          </div>
         </div>
 
         <div className="mt-6 grid gap-3 sm:grid-cols-3">
@@ -371,6 +424,26 @@ export function SchedulesPanel() {
           />
         </div>
       </div>
+
+      {health.status === "unreachable" ? (
+        <div className="mt-5 rounded-2xl border border-amber-300/30 bg-amber-300/10 p-4" role="status">
+          <p className="text-sm font-bold text-amber-100">No se pudo verificar el programador</p>
+          <p className="mt-1 text-xs text-amber-200/80">
+            /api/health no responde. Los backups programados podrían no ejecutarse; revisa el servidor.
+          </p>
+        </div>
+      ) : null}
+
+      {!loading && health.status === "ok" && health.registered !== schedules.length ? (
+        <div className="mt-5 rounded-2xl border border-red-300/30 bg-red-300/10 p-4" role="alert">
+          <p className="text-sm font-bold text-red-100">⚠ El programador no está sincronizado</p>
+          <p className="mt-1 text-xs text-red-200/80">
+            Hay {schedules.length} {schedules.length === 1 ? "schedule guardado" : "schedules guardados"}, pero solo{" "}
+            {health.registered} con cron activo. Los backups programados podrían no ejecutarse. Reinicia el servidor
+            o revisa <code className="rounded bg-slate-800/60 px-1 py-0.5 font-mono">/api/health</code>.
+          </p>
+        </div>
+      ) : null}
 
       {feedback !== null ? (
         <div
@@ -419,12 +492,21 @@ export function SchedulesPanel() {
               toggling={togglingIds.has(s.id)}
               onToggle={(enabled) => void handleToggle(s, enabled)}
               onEdit={() => openEdit(s)}
-              onDelete={() => void handleDelete(s)}
+              onDelete={() => setDeleting(s)}
               onRun={handleRun}
             />
           ))}
         </div>
       )}
+
+      {deleting !== null ? (
+        <DeleteScheduleDialog
+          schedule={deleting}
+          busy={busyIds.has(deleting.id)}
+          onCancel={() => setDeleting(null)}
+          onConfirm={() => void handleDelete(deleting)}
+        />
+      ) : null}
 
       <ScheduleFormDialog
         // Re-mount whenever the editing target changes so the dialog's internal state
@@ -476,4 +558,92 @@ function formatRelativeShort(value: string): string {
   if (abs < h) return `hace ${Math.floor(abs / m)} min`;
   if (abs < d) return `hace ${Math.floor(abs / h)} h`;
   return `hace ${Math.floor(abs / d)} d`;
+}
+
+/** Modal de confirmación para eliminar un schedule (sustituye a window.confirm). */
+function DeleteScheduleDialog({
+  schedule,
+  busy,
+  onCancel,
+  onConfirm,
+}: {
+  schedule: ScheduleViewModel;
+  busy: boolean;
+  onCancel: () => void;
+  onConfirm: () => void;
+}) {
+  const cancelRef = useRef<HTMLButtonElement | null>(null);
+
+  // A11y: foco inicial en "Cancelar" y devolución del foco al elemento previo al cerrar.
+  useEffect(() => {
+    const previouslyFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    cancelRef.current?.focus();
+    return () => {
+      previouslyFocused?.focus?.();
+    };
+  }, []);
+
+  // A11y: Escape cancela la operación (salvo mientras se está eliminando).
+  useEffect(() => {
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === "Escape" && !busy) onCancel();
+    }
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [busy, onCancel]);
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+      onClick={() => {
+        if (!busy) onCancel();
+      }}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="delete-schedule-title"
+        className="w-full max-w-md rounded-[2rem] border border-red-300/30 bg-slate-950 p-6 shadow-2xl shadow-red-900/30"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-center gap-3">
+          <div className="grid size-10 shrink-0 place-items-center rounded-full bg-red-400/20 text-lg">🗑</div>
+          <div className="min-w-0">
+            <p
+              id="delete-schedule-title"
+              className="text-sm font-semibold tracking-[0.2em] text-red-200 uppercase"
+            >
+              Eliminar schedule
+            </p>
+            <p className="mt-0.5 truncate text-xs text-slate-400">{schedule.name}</p>
+          </div>
+        </div>
+
+        <p className="mt-5 text-sm leading-6 text-slate-300">
+          Se eliminará el schedule <span className="font-bold text-white">“{schedule.name}”</span> y su historial
+          de ejecuciones. Esta acción no se puede deshacer.
+        </p>
+
+        <div className="mt-6 flex flex-col gap-3 sm:flex-row">
+          <button
+            ref={cancelRef}
+            type="button"
+            onClick={onCancel}
+            disabled={busy}
+            className="flex-1 rounded-2xl border border-white/10 bg-white/5 px-5 py-3 text-sm font-bold text-white transition hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            Cancelar
+          </button>
+          <button
+            type="button"
+            onClick={onConfirm}
+            disabled={busy}
+            className="flex-1 rounded-2xl border border-red-300/40 bg-red-400/20 px-5 py-3 text-sm font-bold text-red-100 transition hover:bg-red-400/30 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {busy ? "Eliminando..." : "Eliminar"}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
 }

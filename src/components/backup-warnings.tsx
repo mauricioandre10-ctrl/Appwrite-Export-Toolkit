@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 type Props = {
   count: number;
@@ -11,6 +11,22 @@ type Props = {
 /** Badge que muestra el número de warnings de un backup y un modal con los detalles. */
 export function BackupWarnings({ count, messages, backupId }: Props) {
   const [open, setOpen] = useState(false);
+  const panelRef = useRef<HTMLDivElement | null>(null);
+
+  // A11y: foco al panel al abrir, Escape cierra y el foco vuelve al badge al cerrar.
+  useEffect(() => {
+    if (!open) return;
+    const previouslyFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    panelRef.current?.focus();
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === "Escape") setOpen(false);
+    }
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("keydown", onKeyDown);
+      previouslyFocused?.focus?.();
+    };
+  }, [open]);
 
   if (count === 0) {
     return (
@@ -36,7 +52,12 @@ export function BackupWarnings({ count, messages, backupId }: Props) {
           onClick={() => setOpen(false)}
         >
           <div
-            className="w-full max-w-lg max-h-[80vh] overflow-y-auto rounded-[2rem] border border-amber-300/30 bg-slate-950 p-6 shadow-2xl shadow-amber-900/20"
+            ref={panelRef}
+            tabIndex={-1}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="backup-warnings-title"
+            className="w-full max-w-lg max-h-[80vh] overflow-y-auto rounded-[2rem] border border-amber-300/30 bg-slate-950 p-6 shadow-2xl shadow-amber-900/20 outline-none"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center gap-3">
@@ -44,7 +65,10 @@ export function BackupWarnings({ count, messages, backupId }: Props) {
                 ⚠
               </div>
               <div className="min-w-0">
-                <p className="text-sm font-semibold tracking-[0.2em] text-amber-200 uppercase">
+                <p
+                  id="backup-warnings-title"
+                  className="text-sm font-semibold tracking-[0.2em] text-amber-200 uppercase"
+                >
                   Warnings
                 </p>
                 <p className="mt-0.5 truncate font-mono text-[11px] text-slate-400">{backupId}</p>
@@ -52,6 +76,7 @@ export function BackupWarnings({ count, messages, backupId }: Props) {
               <button
                 type="button"
                 onClick={() => setOpen(false)}
+                aria-label="Cerrar"
                 className="ml-auto grid size-8 shrink-0 place-items-center rounded-full bg-white/10 text-xs text-slate-300 hover:bg-white/20"
               >
                 ✕

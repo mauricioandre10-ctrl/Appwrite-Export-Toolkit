@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { ScheduleCronInput } from "./schedule-cron-input";
 
@@ -65,11 +65,52 @@ const DEFAULTS: ScheduleFormValues = {
   enabled: true,
 };
 
+/** Timezone IANA del navegador, con fallback al default si no se puede detectar. */
+function detectBrowserTimezone(): string {
+  if (typeof window === "undefined") return DEFAULTS.timezone;
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || DEFAULTS.timezone;
+  } catch {
+    return DEFAULTS.timezone;
+  }
+}
+
+/**
+ * Valores por defecto del modo creación, con la timezone detectada en el cliente.
+ * Se calcula de forma lazy en el initializer de useState: en SSR devuelve el fallback
+ * y en el cliente la timezone del navegador. Como el diálogo renderiza `null` mientras
+ * está cerrado, nunca hay mismatch de hidratación visible.
+ */
+function createDefaultValues(): ScheduleFormValues {
+  return { ...DEFAULTS, timezone: detectBrowserTimezone() };
+}
+
 /** Diálogo modal con formulario para crear o editar un schedule programado. */
 export function ScheduleFormDialog({ open, initial, onClose, onSubmit, mode }: Props) {
-  const [values, setValues] = useState<ScheduleFormValues>(initial ?? DEFAULTS);
+  const [values, setValues] = useState<ScheduleFormValues>(() => initial ?? createDefaultValues());
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const panelRef = useRef<HTMLDivElement | null>(null);
+
+  // A11y: foco al panel al abrir y devolución del foco al elemento previo al cerrar.
+  useEffect(() => {
+    if (!open) return;
+    const previouslyFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    panelRef.current?.focus();
+    return () => {
+      previouslyFocused?.focus?.();
+    };
+  }, [open]);
+
+  // A11y: Escape cierra el diálogo.
+  useEffect(() => {
+    if (!open) return;
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === "Escape") onClose();
+    }
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [open, onClose]);
 
   if (!open) return null;
 
@@ -92,16 +133,24 @@ export function ScheduleFormDialog({ open, initial, onClose, onSubmit, mode }: P
       onClick={onClose}
     >
       <div
-        className="w-full max-w-2xl max-h-[90vh] overflow-y-auto rounded-[2rem] border border-violet-300/30 bg-slate-950 p-6 shadow-2xl shadow-violet-900/30"
+        ref={panelRef}
+        tabIndex={-1}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="schedule-form-title"
+        aria-describedby="schedule-form-subtitle"
+        className="w-full max-w-2xl max-h-[90vh] overflow-y-auto rounded-[2rem] border border-violet-300/30 bg-slate-950 p-6 shadow-2xl shadow-violet-900/30 outline-none"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center gap-3">
           <div className="grid size-10 place-items-center rounded-full bg-violet-400/20 text-lg">⏰</div>
           <div>
-            <p className="text-sm font-semibold tracking-[0.24em] text-violet-200 uppercase">
+            <p id="schedule-form-title" className="text-sm font-semibold tracking-[0.24em] text-violet-200 uppercase">
               {mode === "create" ? "Nuevo schedule" : "Editar schedule"}
             </p>
-            <p className="text-xs text-slate-400">Configura la programación y el módulo a respaldar</p>
+            <p id="schedule-form-subtitle" className="text-xs text-slate-400">
+              Configura la programación y el módulo a respaldar
+            </p>
           </div>
         </div>
 
