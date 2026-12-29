@@ -1,5 +1,6 @@
 import { statSync } from "node:fs";
-import { PassThrough } from "node:stream";
+import { PassThrough, Readable } from "node:stream";
+import type { ReadableStream as NodeReadableStream } from "node:stream/web";
 
 import { cookies } from "next/headers";
 import { NextResponse } from "next/server";
@@ -76,13 +77,19 @@ export async function POST(request: Request, context: RouteContext) {
 
   const passthrough = new PassThrough();
 
-  const tarStream = tar.create(
-    {
-      cwd: backupRoot,
-      gzip: true,
-      portable: true,
-    },
-    ["."],
+  // tar >= 8 devuelve un ReadableStream web (sin .pipe/.on); Readable.fromWeb
+  // lo adapta a stream de Node conservando los eventos 'error' para el handler.
+  // El cast replica el de http-download.ts: el tipo global resuelve a la versión
+  // DOM (sin asyncIterator) y fromWeb espera la de node:stream/web.
+  const tarStream = Readable.fromWeb(
+    tar.create(
+      {
+        cwd: backupRoot,
+        gzip: true,
+        portable: true,
+      },
+      ["."],
+    ) as unknown as NodeReadableStream<Uint8Array>,
   );
 
   // web-B1: un stream tar sin handler de error lanza un 'error' no capturado
