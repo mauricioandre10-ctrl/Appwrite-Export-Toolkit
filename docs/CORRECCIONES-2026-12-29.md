@@ -121,8 +121,13 @@ Commits atómicos por área (fix-a, fix-b, fix-c, deps, docs). Ningún deploy/pr
   download: tar 8 devuelve `ReadableStream` web → `Readable.fromWeb`), `vitest` 4.1.12,
   `next` 16.5.3. Commits: `be97327`, `e1ec4d0`. **`npm audit`: 0 vulnerabilidades** (antes
   24: 4 críticas, 8 altas). Build y tests OK. Nota: lockfile regenerado con
-  `--legacy-peer-deps` (bug de arborist en npm 10.9.9 con el peer set de vitest 4.1.12;
-  `npm ci` no se ve afectado).
+  `--legacy-peer-deps` (bug de arborist en npm 10.9.9 con el peer set de vitest 4.1.12).
+  **Corrección posterior (hotfix Railpack)**: `npm ci` SÍ se veía afectado — el
+  lockfile generado en modo legacy fallaba el sync-check de `npm ci` en modo normal
+  (hoisting de `picomatch` 2.3.2 vs 4.0.7 para `fdir`), rompiendo el install de
+  Railpack en Dokploy. Fix: `.npmrc` con `legacy-peer-deps=true` en la raíz (Railpack
+  lo respeta porque `.dockerignore` no lo excluye). Verificado con clon limpio de la
+  rama: `npm ci` ✅ + `npm run build` (Next 16, sin `.env`) ✅.
 - **Ola 3 (docs)** ✅ — `FORMATO_BACKUP.md` reescrito con el formato real, `SEGURIDAD.md`
   sincronizado con el modelo vigente, `README.md`/`DEPLOYMENT.md`/`.env.example`
   actualizados, dead code final eliminado (`ndjson-writer.ts`).
