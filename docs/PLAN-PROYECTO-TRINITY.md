@@ -68,6 +68,8 @@ SQL_03_PATH=/data/dbs/mi.sqlite   # archivo dentro del volumen montado
 
 **Retrocompatibilidad:** `APPWRITE_ENDPOINT` / `APPWRITE_PROJECT_ID` / `APPWRITE_API_KEY` siguen funcionando como "proyecto default". Sin `PROJECT_NN` ni `SQL_NN`, la app se comporta exactamente igual que hoy.
 
+**`NAME` es obligatorio en cada grupo numerado:** todo `PROJECT_NN` y todo `SQL_NN` debe incluir su `NAME` (ej.: `neofit`, `migrapp`, `neo-mysql`). Es la **identidad visual** que se usa en toda la UI — chips de selección, progreso del batch, historial del cron, catálogo de import — porque elegir "proyecto 03" es incómodo y elegir "neofit" es obvio. Un grupo numerado incompleto (falta NAME, ENDPOINT, ID o KEY) es **error de config al arrancar** (fail-closed): un proyecto sin nombre no puede seleccionarse cómodamente, así que no existe.
+
 ## 4. Seguridad
 
 - **Redacción pino extendida**: `*_API_KEY`, `*_PASSWORD` y afines nunca se loguean (solo `apiKeyLength`-style y NAME/host). Hay tests que verifican que ningún log contiene secretos.
@@ -78,7 +80,7 @@ SQL_03_PATH=/data/dbs/mi.sqlite   # archivo dentro del volumen montado
 
 ## 5. Fases
 
-Cada fase cierra con `npm run check` (lint + typecheck + tests) y `npm run build` verdes, y se deploya a producción antes de empezar la siguiente.
+Cada fase cierra con `npm run check` (lint + typecheck + tests) y `npm run build` verdes, y se deploya a producción antes de empezar la siguiente. **Toda fase incluye su UI** según la sección [9. Frontend](#9-frontend--trinity-ui); los criterios de aceptación de cada fase referencian los de UI de 9.9.
 
 ### Fase 1 — "Los Álamos": multi-proyecto Appwrite (export manual)
 *El sitio donde se diseñó todo. Acá se diseña el esqueleto multi-proyecto.*
@@ -167,6 +169,132 @@ npm run build   # build de producción exitoso
 ```
 
 Commits en español, autoría consistente, push a la rama de la fase. Nada se considera terminado sin deploy verificado en producción y logs limpios (el mismo criterio que salvó este proyecto en diciembre: **si no se puede ver en la consola, no está funcionando**).
+
+## 9. Frontend — TRINITY UI
+
+El objetivo de UX es uno solo: **escoger cada proyecto cómodamente, por su nombre, sin salir del panel y con una sola mano en el celular.** Todo lo demás (batch, cron, import) se apoya en esa selección.
+
+### 9.1 Navegación e arquitectura de la información
+
+Hoy hay 3 tabs (Export · Schedules · Import). TRINITY los expande a 5, cada sección con su color de acento ya dentro del lenguaje visual actual:
+
+| Tab | Color | Contenido |
+|---|---|---|
+| **Proyectos** | ámbar | Registro Appwrite de solo lectura + probar conexión |
+| **Export** | esmeralda (hoy) | Selección de proyectos + módulos + progreso del batch |
+| **Programados** | violeta (hoy) | Schedules Appwrite y SQL |
+| **Import** | celeste (hoy) | Catálogo de backups + restore |
+| **SQL** | cian (nuevo) | Fuentes SQL + backup/restore manual |
+
+- **Desktop (`lg+`)**: la nav pill actual del AppBar alcanza para 5 tabs.
+- **Mobile (`<lg`)**: barra de tabs con scroll horizontal (`overflow-x-auto`, scrollbar oculto), **sticky arriba** con `backdrop-blur` (estética existente) y `safe-area` para el notch.
+- La selección de proyectos **viaja entre secciones**: lo que se tilda en Export se reutiliza como default en el form de schedule (evita re-elegir lo mismo dos veces).
+
+### 9.2 Identidad de proyecto: el chip NAME
+
+Cada proyecto/fuente SQL se representa siempre con el mismo componente: un **chip de identidad** = `NAME` + dot de estado (verde = última prueba ok, gris = nunca probada, rojo = falló). El chip es la pieza atómica de toda la UI: selección, progreso, historial, catálogo y tarjetas lo reutilizan. Nunca se muestra la key; como máximo `•••• (265 car.)` o el projectId truncado en monospace.
+
+### 9.3 Escoger proyecto para el backup (panel Export)
+
+Selección en **dos niveles dentro de una sola card**:
+
+1. **Proyectos**: grilla de chips con checkbox (nombre grande, endpoint chico truncado, dot de estado) + acciones "Todos" / "Ninguno". Con un solo proyecto (default heredado) no hay selector: va automático, cero fricción para el caso de hoy.
+2. **Módulos**: los botones existentes (all · auth · databases · storage).
+
+- **Barra de acción**: desktop inline; **mobile sticky abajo** (`sticky bottom-0` + blur + safe-area): `⤓ Backupear 3 proyectos`.
+- **Progreso del batch**: cabecera "2 de 6 completos" + **una fila por proyecto**: chip NAME → badge de estado (`en cola` · `corriendo` · `listo` · `falló`) → barra de progreso propia → duración. Filas colapsables; el estado `en cola` hace visible la protección de rate limit (concurrencia 2).
+- Un proyecto que falla **no frena a los demás**: su fila queda roja con el motivo (del log de rechazo) y el batch termina con resumen "5 listos, 1 falló".
+
+```
+Wireframe mobile (Export, 390px):
+┌────────────────────────────┐
+│ ● TRINITY         [cerrar] │
+│ ⟨Proyectos|Export|Prog|...⟩│ ← tabs sticky, scroll
+│ ┌────────────────────────┐ │
+│ │ Backupear              │ │
+│ │ Proyectos (3/6) [Todos]│ │
+│ │ [✓ neofit]  [✓ migrapp]│ │
+│ │ [✓ api-2 ]  [ cms   ]  │ │
+│ │ [ facturas] [ blog   ] │ │
+│ │ Módulo: (todo)(auth)   │ │
+│ │         (dbs)(storage) │ │
+│ │ ─────────────────────  │ │
+│ │ 2 de 6 completos       │ │
+│ │ neofit  ██████░░ 62%   │ │
+│ │ migrapp ● corriendo    │ │
+│ │ api-2   ✓ listo 12.4s  │ │
+│ │ cms     ⏳ en cola      │ │
+│ └────────────────────────┘ │
+│ ╔════════════════════════╗ │
+│ ║  ⤓ Backupear 3 proyectos║ │ ← sticky bottom
+│ ╚════════════════════════╝ │
+└────────────────────────────┘
+```
+
+### 9.4 Programar cron protegiendo el rate limit
+
+El form de schedule existente (`schedule-form-dialog`) se extiende, sin rehacerlo:
+
+- **Tipo**: Appwrite | SQL (segmented control, 2 opciones).
+- **Proyectos** (Appwrite): el mismo multi-select de chips de Export.
+- **Espaciado entre proyectos (stagger)**: select `0s · 30s · 60s · 120s` (default **30s**) con helper en lenguaje claro: *"Los proyectos se respaldan uno por uno, con este intervalo entre cada uno, para no saturar Appwrite."*
+- **Cron**: el input con preview humanizado que ya existe ("Todos los días a las 11:00, hora de Madrid").
+- **Duración estimada**: "≈ N min, según la última ejecución" (calculada con los `durationMs` del historial).
+- **Semáforo global**: si dos schedules disparan casi a la misma hora, comparten el tope de concurrencia 2 del backend; el panel muestra un aviso "Cola global: N exports activos" para que el operador entienda por qué algo está en cola.
+- **429 de Appwrite**: retry automático con backoff; la fila muestra `reintentando (2/3)`.
+- **Card con varios proyectos**: el historial se expande **por proyecto** (nombre + estado + fecha + duración), no un solo run global.
+
+### 9.5 Escoger el backup a importar (panel Import)
+
+Hoy es un `<select>` nativo con `backupId` crudos — se reemplaza por un **catálogo con filtros**:
+
+- **Filtros**: chips por NAME de proyecto (scroll horizontal en mobile) + buscador de texto + orden (más recientes primero).
+- **Cada backup es una card** (no una opción): chip del proyecto, fecha/humanizada ("hoy 13:55"), módulos incluidos, tamaño, badge de estado y checksum ✅/❌ (del validador existente).
+- Al elegir → **sheet de detalle**: counts del manifest (usuarios · documentos · archivos), warnings, y botón "Restaurar".
+- **Restore SQL**: destino = fuente registrada (default: la misma de origen) + política **skip/replace** (radio) + confirmación con el nombre del backup y la fuente en el texto ("Vas a restaurar *neofit 29-dic* en *neo-mysql*").
+- Mobile: el detalle abre como **sheet completo a pantalla** (no modal centrado); en desktop puede ser modal.
+
+### 9.6 Paneles Proyectos y SQL (solo lectura)
+
+- Grilla de cards: **1 columna mobile · 2 en `md` · 3 en `xl`**.
+- Card: NAME grande, endpoint chico truncado, projectId en monospace truncado, botón **Probar conexión** + badge (online / offline / nunca probada, con "hace X min").
+- Nota visible en ambos paneles: *"Para cambiar credenciales, editá las variables de entorno y redeployá"* — el tradeoff elegido hecho interfaz, no sorpresa.
+- El panel SQL agrega por fuente: "Backupear ahora" y "Ir a importar".
+
+### 9.7 Reglas responsive (globales)
+
+- **Mobile-first**: base = 1 columna; `sm:` (640px) = 2 columnas; `lg:` (1024px) = grid del dashboard como hoy. Referencia de prueba: **320px** (mínimo que ya se corrigió una vez en schedules) y **390px** (iPhone común).
+- Touch targets ≥ 44px; chips con `flex-wrap` (patrón que ya existe desde c827b10).
+- Modals desktop → **bottom sheets / pantallas completas** en mobile (form de schedule y detalle de import).
+- Sticky: header de tabs arriba, barra de acción abajo; ambos con `backdrop-blur` y `safe-area-inset`.
+- Sistema de diseño existente **sin cambios**: fondo `#071015`, cards `rounded-[1.75rem] border-white/10 bg-white/[0.06] backdrop-blur-xl`, acentos por sección.
+- Scroll horizontal **solo** en la barra de tabs y los chips de filtro; nunca en el layout general.
+
+### 9.8 Inventario de componentes
+
+**Nuevos:**
+- `project-picker.tsx` — grilla de chips + "Todos/Ninguno" (se reutiliza en Export y en el form de schedule).
+- `batch-progress.tsx` — progreso padre + filas por proyecto.
+- `identity-chip.tsx` — chip NAME + dot de estado (átomo compartido).
+- `project-card.tsx` — card de registro (proyectos y fuentes SQL).
+- `sql-panel.tsx` — panel completo de la sección SQL.
+- `backup-catalog.tsx` — filtros + cards de backups (reemplaza el `<select>` del import).
+- `tab-bar.tsx` — nav de 5 tabs con scroll mobile.
+- `bottom-sheet.tsx` — sheet móvil reutilizable.
+
+**Modificados:**
+- `page.tsx` (1464 líneas): extraer secciones a componentes para no hincharlo más; sumar tabs nuevos.
+- `export-panel.tsx` — project-picker + batch progress + sticky bar.
+- `import-panel.tsx` — catálogo con filtros en lugar de select nativo.
+- `schedule-form-dialog.tsx` — tipo Appwrite/SQL + proyectos + stagger + duración estimada.
+- `schedule-card.tsx` — historial expandido por proyecto.
+
+### 9.9 Criterios de aceptación de UI (por fase)
+
+- **F1**: en 390px se pueden tildar 2+ proyectos por nombre sin scroll horizontal; el batch muestra fila por proyecto; la barra sticky es usable con un pulgar.
+- **F2**: crear un schedule con 3 proyectos + stagger toma menos de 30 segundos; la card muestra historial por proyecto; el aviso "cola global" aparece si hay overlap.
+- **F3**: el catálogo filtra por nombre de proyecto y busca por texto; el restore SQL pide política skip/replace + confirmación con nombres explícitos.
+- **F4**: un cron SQL se crea y se ve disparándose en el panel; toda la UI nueva probada en 320px y 390px.
 
 ---
 
