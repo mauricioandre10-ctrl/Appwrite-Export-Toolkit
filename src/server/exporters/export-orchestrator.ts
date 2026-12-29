@@ -146,6 +146,20 @@ export async function exportBackup(input: {
   const jobLogger = new ExportJobLogger(backupRoot);
   await writer.ensureDir();
   await jobLogger.info("Export started", { backupId, selection: input.selection });
+  // Consola: contexto del export, incluida la config de Appwrite usada. NUNCA se
+  // loguea la key; su LONGITUD ayuda a detectar keys cortadas/inválidas en el
+  // contenedor (p. ej. la vieja de 530 caracteres → 401 en cada módulo).
+  logger.info(
+    {
+      backupId,
+      jobId: input.jobId,
+      selection: input.selection,
+      endpoint: input.config.APPWRITE_ENDPOINT,
+      projectId: input.config.APPWRITE_PROJECT_ID,
+      apiKeyLength: input.config.APPWRITE_API_KEY.length,
+    },
+    "Export started",
+  );
 
   if (input.jobId !== undefined) {
     await updateJob(input.jobId, { status: "running", phase: "initializing", module: "", percent: 0 });
@@ -172,6 +186,7 @@ export async function exportBackup(input: {
   for (let i = 0; i < modules.length; i++) {
     const moduleName = modules[i]!;
     await jobLogger.info("Module export started", { module: moduleName });
+    logger.info({ module: moduleName, jobId: input.jobId }, "Module export started");
 
     if (input.jobId !== undefined) {
       const percent = computeExportPercent(modules, i);
@@ -188,6 +203,10 @@ export async function exportBackup(input: {
         counts: result.counts,
         warnings: result.warnings.length,
       });
+      logger.info(
+        { module: moduleName, status: result.status, counts: result.counts, warnings: result.warnings.length },
+        "Module export finished",
+      );
     } catch (error) {
       const message = error instanceof Error ? error.message : "Unknown module export error";
       results.push({
@@ -198,6 +217,7 @@ export async function exportBackup(input: {
         files: [],
       });
       await jobLogger.error("Module export failed", { module: moduleName, error: message });
+      logger.error({ module: moduleName, jobId: input.jobId, error: message }, "Module export failed");
     }
   }
 
@@ -237,6 +257,11 @@ export async function exportBackup(input: {
     warnings: manifest.warnings,
     manifestPath: path.relative(process.cwd(), manifestPath),
   };
+
+  logger.info(
+    { backupId, status: summary.status, counts: summary.counts, warnings: summary.warnings.length },
+    "Export finished",
+  );
 
   return summary;
 }

@@ -51,11 +51,40 @@ export async function register(): Promise<void> {
     bootstrap();
     bootstrapped = true;
     logger.info({ dir: getSchedulesDir() }, "Schedules bootstrap completed");
+    await logAppwriteConfigSummary();
     installShutdownHandlers();
   } catch (err) {
     logger.error(
       { err: err instanceof Error ? err.message : String(err) },
       "Failed to bootstrap schedules",
+    );
+  }
+}
+
+/**
+ * Resume en consola la config de Appwrite de origen al arrancar, SIN secretos:
+ * endpoint, projectId y la LONGITUD de la API key. Una key cortada/inválida en el
+ * contenedor se detecta aquí en el arranque y en cada "Module export failed" con
+ * 401 (ver export-orchestrator). Los imports son dinámicos por el mismo motivo
+ * que el resto de este módulo (evitar cargar código de servidor en Edge).
+ */
+async function logAppwriteConfigSummary(): Promise<void> {
+  const { logger } = await import("@/server/utils/logger");
+  try {
+    const { loadAppwriteConfig } = await import("./server/appwrite/config");
+    const config = loadAppwriteConfig();
+    logger.info(
+      {
+        endpoint: config.APPWRITE_ENDPOINT,
+        projectId: config.APPWRITE_PROJECT_ID,
+        apiKeyLength: config.APPWRITE_API_KEY.length,
+      },
+      "Appwrite source config loaded",
+    );
+  } catch (err) {
+    logger.warn(
+      { err: err instanceof Error ? err.message : String(err) },
+      "Appwrite source config not available; exports will fail until it is configured",
     );
   }
 }

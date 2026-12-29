@@ -1,9 +1,11 @@
 /**
  * Configuración de Next.js.
  *
- * - `output: "standalone"` genera un build autónomo para Docker.
  * - Define headers de seguridad (CSP, HSTS, X-Frame-Options, etc.)
  *   aplicados a todas las rutas de la aplicación.
+ * - El despliegue (Railpack en Dokploy) ejecuta `npm run start` → `next start`,
+ *   por lo que NO se usa `output: "standalone"`: generaba un warning de runtime
+ *   ("next start does not work with output: standalone") y artefactos sin uso.
  */
 import type { NextConfig } from "next";
 
@@ -58,7 +60,6 @@ const securityHeaders = [
 ];
 
 const nextConfig: NextConfig = {
-  output: "standalone",
   async headers() {
     return [
       {

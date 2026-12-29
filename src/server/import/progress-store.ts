@@ -5,6 +5,8 @@ import os from "node:os";
 import { randomBytes } from "node:crypto";
 import { z } from "zod";
 
+import { logger } from "../utils/logger";
+
 const jobLocks = new Map<string, Promise<void>>();
 
 /**
@@ -209,6 +211,7 @@ export async function createJob(jobId: string, type: "import" | "export"): Promi
     finishedAt: "",
   };
   await writeJob(job);
+  logger.info({ jobId, type }, "Job created");
   return job;
 }
 
@@ -263,6 +266,14 @@ export async function completeJob(jobId: string, result?: unknown, error?: strin
     job.result = result;
     job.error = error;
     await writeJob(job);
+
+    const startedMs = new Date(job.startedAt).getTime();
+    const durationMs = Number.isFinite(startedMs) ? Date.now() - startedMs : undefined;
+    if (error !== undefined) {
+      logger.error({ jobId, type: job.type, error, durationMs }, "Job failed");
+    } else {
+      logger.info({ jobId, type: job.type, durationMs }, "Job completed");
+    }
   });
 }
 
