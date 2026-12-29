@@ -388,7 +388,7 @@ export function SchedulesPanel() {
               persisten en <code className="rounded bg-slate-800/60 px-1.5 py-0.5 font-mono text-xs">BACKUP_OUTPUT_DIR/.schedules</code>.
             </p>
           </div>
-          <div className="flex items-center gap-3 self-start">
+          <div className="flex flex-wrap items-center gap-3 self-start">
             {!loading && health.status === "ok" && health.registered === schedules.length ? (
               <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-300/25 bg-emerald-300/10 px-3 py-1.5 text-[11px] font-bold text-emerald-200">
                 <span className="h-1.5 w-1.5 rounded-full bg-emerald-300" aria-hidden="true" />
