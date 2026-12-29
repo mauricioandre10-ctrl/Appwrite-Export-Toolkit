@@ -17,6 +17,14 @@ import { logger } from "../utils/logger";
 
 const SCHEDULES_DIRNAME = ".schedules";
 
+/**
+ * Nombre del archivo donde el scheduler publica su estado para las demás
+ * instancias (ver scheduler-engine.ts). Vive en el mismo directorio que los
+ * schedules pero NO es un schedule: listSchedules lo ignora para no loguear
+ * "Skipping invalid schedule file" en cada lectura.
+ */
+export const ENGINE_STATE_FILENAME = "engine-state.json";
+
 let cachedDir: string | null = null;
 
 function resolveSchedulesDir(): string {
@@ -111,6 +119,8 @@ export function listSchedules(): Schedule[] {
   const schedules: Schedule[] = [];
   for (const entry of entries) {
     if (!entry.endsWith(".json")) continue;
+    // El estado del engine no es un schedule: ignorarlo sin loguear warning.
+    if (entry === ENGINE_STATE_FILENAME || entry === `${ENGINE_STATE_FILENAME}.tmp`) continue;
     const filePath = path.join(dir, entry);
     try {
       const stat = statSync(filePath);

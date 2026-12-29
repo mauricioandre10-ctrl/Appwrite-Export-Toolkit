@@ -186,6 +186,42 @@ describe("schedules storage", () => {
     }
   });
 
+  it("ignores engine-state.json when listing schedules (no invalid-file warnings)", async () => {
+    const { resetSchedulesDirCache } = await import("./storage");
+    resetSchedulesDirCache();
+    const { createSchedule, deleteSchedule, listSchedules, getSchedulesDir, ENGINE_STATE_FILENAME } =
+      await import("./storage");
+
+    const created = createSchedule({
+      name: "Solo schedules",
+      cronExpression: "0 0 * * *",
+      timezone: "UTC",
+      module: "all",
+      target: "source",
+      enabled: true,
+    });
+
+    // El engine publica su estado en el mismo dir: no debe contarse como
+    // schedule ni loguear "Skipping invalid schedule file".
+    const { writeFileSync } = await import("node:fs");
+    writeFileSync(
+      path.join(getSchedulesDir(), ENGINE_STATE_FILENAME),
+      JSON.stringify({ registered: 1, ids: [created.id], updatedAt: Date.now() }),
+      "utf-8",
+    );
+
+    const { logger } = await import("../utils/logger");
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+    const schedules = listSchedules();
+    expect(schedules).toHaveLength(1);
+    expect(schedules[0]?.id).toBe(created.id);
+    const logged = warn.mock.calls.flat().join(" ");
+    expect(logged).not.toMatch(/Skipping invalid schedule file/i);
+    warn.mockRestore();
+
+    deleteSchedule(created.id);
+  });
+
   function resolveDir(): string {
     return path.join(tempDir, ".schedules");
   }

@@ -6,7 +6,7 @@ import { z } from "zod";
 import { logger } from "../utils/logger";
 import { cleanupOldJobs } from "../import/progress-store";
 import { acquireLock, releaseLock } from "./lock";
-import { getSchedule, getSchedulesDir, listSchedules } from "./storage";
+import { ENGINE_STATE_FILENAME, getSchedule, getSchedulesDir, listSchedules } from "./storage";
 import type { Schedule } from "./types";
 
 const jobs = new Map<string, Cron>();
@@ -16,9 +16,6 @@ const inflightTicks = new Set<Promise<void>>();
 
 /** Tope por defecto del drain al apagar (ver A18). */
 const SHUTDOWN_DRAIN_MS = 30_000;
-
-/** Archivo donde la instancia dueña del engine publica su estado (ver /api/health). */
-const ENGINE_STATE_FILENAME = "engine-state.json";
 
 /** Intervalo del watcher: escanea el dir de schedules buscando cambios (fingerprint). */
 const WATCH_INTERVAL_MS = 5_000;
