@@ -9,6 +9,7 @@ import { getNextRun, register as registerSchedule } from "@/server/schedules/sch
 import { getCurrentJob } from "@/server/schedules/running-jobs";
 import { createSchedule, getSchedule, listScheduleSummaries } from "@/server/schedules/storage";
 import { scheduleInputSchema, type Schedule, type ScheduleSummary } from "@/server/schedules/types";
+import { logApiRejection } from "@/server/utils/api-rejection";
 
 export const dynamic = "force-dynamic";
 
@@ -70,6 +71,7 @@ export async function GET(): Promise<NextResponse> {
   const sessionToken = cookieStore.get(sessionCookieName)?.value;
 
   if (!isValidSessionToken(sessionToken)) {
+    logApiRejection("GET /api/schedules", 401);
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
@@ -100,16 +102,19 @@ export async function POST(request: Request): Promise<NextResponse> {
   const sessionToken = cookieStore.get(sessionCookieName)?.value;
 
   if (!isValidSessionToken(sessionToken)) {
+    logApiRejection("POST /api/schedules", 401);
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
   // web-B2: rate limiting por sesión también en mutaciones de schedules.
   if (sessionToken && isSessionRateLimited(sessionToken)) {
+    logApiRejection("POST /api/schedules", 429);
     return NextResponse.json({ error: "Rate limit exceeded" }, { status: 429 });
   }
 
   const csrfToken = await getCsrfTokenFromRequest(request);
   if (!(await validateCsrfToken(csrfToken))) {
+    logApiRejection("POST /api/schedules", 403);
     return NextResponse.json({ error: "CSRF validation failed" }, { status: 403 });
   }
 

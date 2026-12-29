@@ -1,8 +1,13 @@
 /**
  * Tests del store de sesiones (A1) — tokens opacos aleatorios (no derivados
  * de credenciales), expiración con deslizamiento (sliding) y revocación real
- * en logout. Además verifica que session.ts delega la validación al store.
+ * en logout. Además verifica que session.ts delega la validación al store y
+ * que la persistencia en disco (SESSION_PERSIST) sobrevive a reinicios.
  */
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { createSession, destroySession, isValidSessionToken } from "./session-store";
@@ -92,5 +97,52 @@ describe("session-store", () => {
     destroySession(token);
     expect(isValidViaSession(token)).toBe(false);
     expect(isValidViaSession(undefined)).toBe(false);
+  });
+});
+
+describe("session-store persistence (SESSION_PERSIST)", () => {
+  it("sessions survive a module reload (container restart) when persistence is on", async () => {
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "sessions-test-"));
+    const prevDir = process.env.BACKUP_OUTPUT_DIR;
+    const prevPersist = process.env.SESSION_PERSIST;
+    process.env.BACKUP_OUTPUT_DIR = tempDir;
+    process.env.SESSION_PERSIST = "1";
+    vi.resetModules();
+    try {
+      const first = await import("./session-store");
+      const token = first.createSession("admin");
+      await first._persistSessionsNow();
+
+      // Reinicio simulado: instancia nueva del módulo → carga desde sessions.json.
+      vi.resetModules();
+      const reloaded = await import("./session-store");
+      expect(reloaded.isValidSessionToken(token)).toBe(true);
+
+      // El logout también persiste la revocación.
+      reloaded.destroySession(token);
+      await reloaded._persistSessionsNow();
+
+      vi.resetModules();
+      const afterLogout = await import("./session-store");
+      expect(afterLogout.isValidSessionToken(token)).toBe(false);
+      await afterLogout._persistSessionsNow();
+    } finally {
+      vi.resetModules();
+      if (prevDir === undefined) delete process.env.BACKUP_OUTPUT_DIR;
+      else process.env.BACKUP_OUTPUT_DIR = prevDir;
+      if (prevPersist === undefined) delete process.env.SESSION_PERSIST;
+      else process.env.SESSION_PERSIST = prevPersist;
+      await fs.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not touch disk when persistence is off (default under vitest)", async () => {
+    vi.resetModules();
+    const mod = await import("./session-store");
+    const token = mod.createSession("admin");
+    expect(mod.isValidSessionToken(token)).toBe(true);
+    // No-op: la persistencia está desactivada bajo vitest por defecto.
+    await mod._persistSessionsNow();
+    mod.destroySession(token);
   });
 });

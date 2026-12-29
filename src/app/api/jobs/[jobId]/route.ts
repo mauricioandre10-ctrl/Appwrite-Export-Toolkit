@@ -3,6 +3,7 @@ import { NextResponse } from "next/server";
 
 import { isValidSessionToken, sessionCookieName } from "@/server/auth/session";
 import { getJob, isValidJobId } from "@/server/import/progress-store";
+import { logApiRejection } from "@/server/utils/api-rejection";
 
 export const dynamic = "force-dynamic";
 
@@ -32,6 +33,7 @@ export async function GET(
   const sessionToken = cookieStore.get(sessionCookieName)?.value;
 
   if (!isValidSessionToken(sessionToken)) {
+    logApiRejection("GET /api/jobs/[jobId]", 401);
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 

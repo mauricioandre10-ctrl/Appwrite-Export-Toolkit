@@ -11,6 +11,7 @@ import { resolveManagedBackupPath } from "@/server/backups/catalog";
 import { isValidSessionToken, sessionCookieName } from "@/server/auth/session";
 import { validateCsrfToken, getCsrfTokenFromRequest } from "@/server/auth/csrf";
 import { isSessionRateLimited, recordSessionRequest } from "@/server/auth/rate-limit";
+import { logApiRejection } from "@/server/utils/api-rejection";
 import { logger } from "@/server/utils/logger";
 
 export const dynamic = "force-dynamic";
@@ -46,16 +47,19 @@ export async function POST(request: Request, context: RouteContext) {
   const sessionToken = cookieStore.get(sessionCookieName)?.value;
 
   if (!isValidSessionToken(sessionToken)) {
+    logApiRejection("POST /api/backups/[backupId]/download", 401);
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
   // web-B2: rate limiting por sesión también en descargas.
   if (sessionToken && isSessionRateLimited(sessionToken)) {
+    logApiRejection("POST /api/backups/[backupId]/download", 429);
     return NextResponse.json({ error: "Rate limit exceeded" }, { status: 429 });
   }
 
   const csrfToken = await getCsrfTokenFromRequest(request);
   if (!(await validateCsrfToken(csrfToken))) {
+    logApiRejection("POST /api/backups/[backupId]/download", 403);
     return NextResponse.json({ error: "CSRF validation failed" }, { status: 403 });
   }
 

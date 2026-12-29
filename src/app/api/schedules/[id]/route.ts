@@ -8,6 +8,7 @@ import { isSessionRateLimited, recordSessionRequest } from "@/server/auth/rate-l
 import { deleteSchedule, getSchedule, updateSchedule } from "@/server/schedules/storage";
 import { refreshAfterPatch, unregister } from "@/server/schedules/scheduler-engine";
 import { schedulePatchSchema } from "@/server/schedules/types";
+import { logApiRejection } from "@/server/utils/api-rejection";
 import { logger } from "@/server/utils/logger";
 
 export const dynamic = "force-dynamic";
@@ -36,16 +37,19 @@ export async function PATCH(request: Request, context: RouteContext): Promise<Ne
   const sessionToken = cookieStore.get(sessionCookieName)?.value;
 
   if (!isValidSessionToken(sessionToken)) {
+    logApiRejection("PATCH /api/schedules/[id]", 401);
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
   // web-B2: rate limiting por sesión también en mutaciones de schedules.
   if (sessionToken && isSessionRateLimited(sessionToken)) {
+    logApiRejection("PATCH /api/schedules/[id]", 429);
     return NextResponse.json({ error: "Rate limit exceeded" }, { status: 429 });
   }
 
   const csrfToken = await getCsrfTokenFromRequest(request);
   if (!(await validateCsrfToken(csrfToken))) {
+    logApiRejection("PATCH /api/schedules/[id]", 403);
     return NextResponse.json({ error: "CSRF validation failed" }, { status: 403 });
   }
 
@@ -113,16 +117,19 @@ export async function DELETE(request: Request, context: RouteContext): Promise<N
   const sessionToken = cookieStore.get(sessionCookieName)?.value;
 
   if (!isValidSessionToken(sessionToken)) {
+    logApiRejection("DELETE /api/schedules/[id]", 401);
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
   // web-B2: rate limiting por sesión también en mutaciones de schedules.
   if (sessionToken && isSessionRateLimited(sessionToken)) {
+    logApiRejection("DELETE /api/schedules/[id]", 429);
     return NextResponse.json({ error: "Rate limit exceeded" }, { status: 429 });
   }
 
   const csrfToken = await getCsrfTokenFromRequest(request);
   if (!(await validateCsrfToken(csrfToken))) {
+    logApiRejection("DELETE /api/schedules/[id]", 403);
     return NextResponse.json({ error: "CSRF validation failed" }, { status: 403 });
   }
 

@@ -23,6 +23,7 @@ import { sessionCookieName, getLoginConfig, safeEqual, isValidSessionToken } fro
 import { createSession, destroySession } from "@/server/auth/session-store";
 import { validateCsrfToken, getCsrfToken } from "@/server/auth/csrf";
 import { extractClientIp, isRateLimited, recordFailedAttempt, resetAttempts } from "@/server/auth/rate-limit";
+import { logger } from "@/server/utils/logger";
 
 /** Limpia mensajes de error para evitar filtrar paths del sistema al usuario. */
 function sanitizeErrorMessage(error: unknown, fallback: string): string {
@@ -1392,6 +1393,8 @@ async function loginAction(formData: FormData) {
   // CSRF not required for login (first form submission)
   if (!loginConfig.ready || !safeEqual(user, loginConfig.user) || !safeEqual(password, loginConfig.password)) {
     recordFailedAttempt(ip);
+    // Visibilidad de intentos fallidos en consola (nunca se loguea el password).
+    logger.warn({ ip, user }, "Login failed");
     redirect("/?error=invalid");
   }
 

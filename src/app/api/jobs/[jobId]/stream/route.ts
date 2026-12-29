@@ -3,6 +3,7 @@ import { cookies } from "next/headers";
 import { isValidSessionToken, sessionCookieName } from "@/server/auth/session";
 import { getJob, isValidJobId } from "@/server/import/progress-store";
 import { streamJob } from "@/server/jobs/job-streamer";
+import { logApiRejection } from "@/server/utils/api-rejection";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -41,6 +42,7 @@ export async function GET(
   const sessionToken = cookieStore.get(sessionCookieName)?.value;
 
   if (!isValidSessionToken(sessionToken)) {
+    logApiRejection("GET /api/jobs/[jobId]/stream", 401);
     return new Response(JSON.stringify({ error: "Unauthorized" }), {
       status: 401,
       headers: { "Content-Type": "application/json" },

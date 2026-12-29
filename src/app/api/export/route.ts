@@ -7,6 +7,7 @@ import { validateCsrfToken, getCsrfTokenFromRequest } from "@/server/auth/csrf";
 import { createJobId, createJob, updateJob } from "@/server/import/progress-store";
 import { startJobExecution } from "@/server/jobs/job-streamer";
 import { isSessionRateLimited, recordSessionRequest } from "@/server/auth/rate-limit";
+import { logApiRejection } from "@/server/utils/api-rejection";
 
 export const dynamic = "force-dynamic";
 
@@ -40,15 +41,18 @@ export async function POST(request: Request) {
   const sessionToken = cookieStore.get(sessionCookieName)?.value;
 
   if (!isValidSessionToken(sessionToken)) {
+    logApiRejection("POST /api/export", 401);
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
   if (sessionToken && isSessionRateLimited(sessionToken)) {
+    logApiRejection("POST /api/export", 429);
     return NextResponse.json({ error: "Rate limit exceeded" }, { status: 429 });
   }
 
   const csrfToken = await getCsrfTokenFromRequest(request);
   if (!(await validateCsrfToken(csrfToken))) {
+    logApiRejection("POST /api/export", 403);
     return NextResponse.json({ error: "CSRF validation failed" }, { status: 403 });
   }
 

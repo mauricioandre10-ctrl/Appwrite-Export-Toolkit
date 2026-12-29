@@ -9,6 +9,7 @@ import { acquireLock, releaseLock } from "@/server/schedules/lock";
 import { appendRun } from "@/server/schedules/storage";
 import { runScheduledExport } from "@/server/schedules/schedule-runner";
 import { setCurrentJob } from "@/server/schedules/running-jobs";
+import { logApiRejection } from "@/server/utils/api-rejection";
 import { logger } from "@/server/utils/logger";
 
 export const dynamic = "force-dynamic";
@@ -28,19 +29,19 @@ export async function POST(request: Request, context: RouteContext): Promise<Nex
   const sessionToken = cookieStore.get(sessionCookieName)?.value;
 
   if (!isValidSessionToken(sessionToken)) {
-    logger.warn({ route: "POST /api/schedules/[id]/run", status: 401 }, "API request rejected");
+    logApiRejection("POST /api/schedules/[id]/run", 401);
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
   // web-B2: rate limiting por sesión también en el run manual.
   if (sessionToken && isSessionRateLimited(sessionToken)) {
-    logger.warn({ route: "POST /api/schedules/[id]/run", status: 429 }, "API request rejected");
+    logApiRejection("POST /api/schedules/[id]/run", 429);
     return NextResponse.json({ error: "Rate limit exceeded" }, { status: 429 });
   }
 
   const csrfToken = await getCsrfTokenFromRequest(request);
   if (!(await validateCsrfToken(csrfToken))) {
-    logger.warn({ route: "POST /api/schedules/[id]/run", status: 403 }, "API request rejected");
+    logApiRejection("POST /api/schedules/[id]/run", 403);
     return NextResponse.json({ error: "CSRF validation failed" }, { status: 403 });
   }
 
@@ -52,12 +53,12 @@ export async function POST(request: Request, context: RouteContext): Promise<Nex
   const { getSchedule } = await import("@/server/schedules/storage");
   const schedule = getSchedule(id);
   if (schedule === null) {
-    logger.warn({ route: "POST /api/schedules/[id]/run", status: 404, id }, "API request rejected");
+    logApiRejection("POST /api/schedules/[id]/run", 404, { id });
     return NextResponse.json({ error: "Schedule not found" }, { status: 404 });
   }
 
   if (!acquireLock(id)) {
-    logger.warn({ route: "POST /api/schedules/[id]/run", status: 409, id }, "API request rejected");
+    logApiRejection("POST /api/schedules/[id]/run", 409, { id });
     return NextResponse.json(
       { error: "Schedule is already running" },
       { status: 409 },
