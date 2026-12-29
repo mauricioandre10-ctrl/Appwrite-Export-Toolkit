@@ -52,6 +52,7 @@ export async function register(): Promise<void> {
     bootstrapped = true;
     logger.info({ dir: getSchedulesDir() }, "Schedules bootstrap completed");
     await logAppwriteConfigSummary();
+    await preloadProjectRegistry();
     installShutdownHandlers();
   } catch (err) {
     logger.error(
@@ -86,6 +87,28 @@ async function logAppwriteConfigSummary(): Promise<void> {
       { err: err instanceof Error ? err.message : String(err) },
       "Appwrite source config not available; exports will fail until it is configured",
     );
+  }
+}
+
+/**
+ * Precarga (dispara la carga perezosa) del registro de proyectos TRINITY al
+ * arrancar para que un `ProjectConfigError` sea visible en la consola desde el
+ * primer momento. El resumen ("Project registry loaded") lo loguea el propio
+ * registry — acá NO se duplica el log. El error se loguea con sus issues pero
+ * NUNCA tumba el arranque (mismo patrón fail-soft que el resto de este módulo).
+ */
+async function preloadProjectRegistry(): Promise<void> {
+  const { logger } = await import("@/server/utils/logger");
+  try {
+    const { getProjects } = await import("./server/projects/registry");
+    getProjects();
+  } catch (err) {
+    const { ProjectConfigError } = await import("./server/projects/registry");
+    if (err instanceof ProjectConfigError) {
+      logger.error({ issues: err.issues }, "Project registry invalid");
+    } else {
+      logger.error({ err: err instanceof Error ? err.message : String(err) }, "Project registry could not be loaded");
+    }
   }
 }
 

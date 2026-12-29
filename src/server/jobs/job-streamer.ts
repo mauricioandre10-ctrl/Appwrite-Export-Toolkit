@@ -1,13 +1,27 @@
 import { exportBackup, parseExportSelection } from "../exporters/export-orchestrator";
 import { importBackup, parseImportSelection } from "../import/import-orchestrator";
 import { createAppwriteServices } from "../appwrite/client";
-import { loadAppwriteConfig, loadTargetConfig } from "../appwrite/config";
+import { loadAppwriteConfig, loadTargetConfig, type AppwriteConfig } from "../appwrite/config";
 import { cleanupOldJobs, completeJob, getJob, updateJob, type JobProgress } from "../import/progress-store";
+import { getProject } from "../projects/registry";
+import { projectToAppwriteConfig } from "../projects/config-mapping";
 import { logger } from "../utils/logger";
 
 /** Evento emitido durante el streaming de un job, incluyendo progreso, finalización o error. */
 export type StreamEvent =
-  | { event: "progress"; data: { jobId: string; percent: number; phase: string; module: string; detail: string } }
+  | {
+      event: "progress";
+      data: {
+        jobId: string;
+        percent: number;
+        phase: string;
+        module: string;
+        detail: string;
+        /** Estado actual del job (pending/running/…): permite al cliente distinguir
+         *  "en cola" (esperando slot) de "corriendo" en batches multi-proyecto. */
+        status: string;
+      };
+    }
   | { event: "complete"; data: { jobId: string; status: "completed"; redirectUrl: string } }
   | { event: "error-event"; data: { jobId: string; error: string } };
 
@@ -160,7 +174,7 @@ export async function runJobExecution(job: JobProgress): Promise<void> {
     await updateJob(job.jobId, { status: "running" });
 
     if (job.type === "export") {
-      await runExportExecution(job.jobId, job.module || "all");
+      await runExportExecution(job.jobId, job.module || "all", job.projectRef);
     } else {
       await runImportExecution(job.jobId, job.module || "all", job.result as string | undefined);
     }
@@ -174,8 +188,20 @@ export async function runJobExecution(job: JobProgress): Promise<void> {
   }
 }
 
-async function runExportExecution(jobId: string, moduleParam: string): Promise<void> {
-  const config = loadAppwriteConfig();
+async function runExportExecution(jobId: string, moduleParam: string, projectRef?: string): Promise<void> {
+  // TRINITY Fase 1: con projectRef el export usa el proyecto del registro;
+  // sin él, el comportamiento es idéntico al histórico (config por env).
+  let config: AppwriteConfig;
+  if (projectRef !== undefined) {
+    const profile = getProject(projectRef);
+    if (profile === null) {
+      await completeJob(jobId, undefined, `Proyecto «${projectRef}» no encontrado en la configuración`);
+      return;
+    }
+    config = projectToAppwriteConfig(profile, loadAppwriteConfig());
+  } else {
+    config = loadAppwriteConfig();
+  }
   const services = createAppwriteServices(config);
   const selection = parseExportSelection(moduleParam);
 
@@ -333,7 +359,14 @@ function emitProgressFromJob(
   lastEmitted.phase = job.phase;
   lastEmitted.module = job.module;
   lastEmitted.status = job.status;
-  emit("progress", { jobId, percent: job.percent, phase: job.phase, module: job.module, detail: job.detail });
+  emit("progress", {
+    jobId,
+    percent: job.percent,
+    phase: job.phase,
+    module: job.module,
+    detail: job.detail,
+    status: job.status,
+  });
   return true;
 }
 

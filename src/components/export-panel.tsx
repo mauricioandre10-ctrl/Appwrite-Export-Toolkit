@@ -1,8 +1,11 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { useRouter } from "next/navigation";
 
 import { toFriendlyApiError } from "@/components/api-error";
+import { BatchProgress, getPhaseInfo, type BatchRow } from "@/components/batch-progress";
+import { ProjectPicker, type ProjectOption } from "@/components/project-picker";
 
 type JobProgress = {
   jobId: string;
@@ -12,24 +15,10 @@ type JobProgress = {
   status: string;
 };
 
-type PhaseInfo = {
-  label: string;
-  emoji: string;
+type JobCompleteData = {
+  status?: string;
+  redirectUrl?: string;
 };
-
-const PHASE_LABELS: Record<string, PhaseInfo> = {
-  preparando: { label: "Preparando", emoji: "⚙️" },
-  initializing: { label: "Inicializando", emoji: "🚀" },
-  exporting: { label: "Exportando", emoji: "📦" },
-  checksums: { label: "Calculando checksums", emoji: "🔐" },
-  loading: { label: "Cargando metadatos", emoji: "📥" },
-  importing: { label: "Importando", emoji: "📥" },
-  finalizing: { label: "Finalizando", emoji: "✨" },
-};
-
-function getPhaseInfo(phase: string): PhaseInfo {
-  return PHASE_LABELS[phase] ?? { label: phase, emoji: "⏳" };
-}
 
 /** Labels consistentes con schedule-form-dialog.tsx para los módulos soportados. */
 const MODULE_LABELS: Record<string, string> = {
@@ -39,33 +28,143 @@ const MODULE_LABELS: Record<string, string> = {
   storage: "Solo Storage",
 };
 
+type BatchResponse = {
+  batchJobId: string;
+  jobs: Array<{ jobId: string; projectId: string; name: string }>;
+};
+
+type BatchSummaryState = {
+  done: number;
+  failed: number;
+};
+
+type JobStreamHandlers = {
+  onProgress: (progress: JobProgress) => void;
+  onComplete: (data: JobCompleteData) => void;
+  onError: (error: string) => void;
+};
+
+/**
+ * Suscribe un EventSource al stream SSE de un job y devuelve la función de
+ * cierre. Wiring único (open/listeners/close/reconnect-timeout) compartido por
+ * el flujo legacy (un job) y el batch (un stream por hijo).
+ */
+function openJobStream(jobId: string, handlers: JobStreamHandlers): () => void {
+  const es = new EventSource(`/api/jobs/${jobId}/stream`);
+  let settled = false;
+  let lostTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function close() {
+    settled = true;
+    if (lostTimer !== null) clearTimeout(lostTimer);
+    es.close();
+  }
+
+  es.addEventListener("progress", (e) => {
+    handlers.onProgress(JSON.parse((e as MessageEvent).data) as JobProgress);
+  });
+
+  es.addEventListener("complete", (e) => {
+    const data = JSON.parse((e as MessageEvent).data) as JobCompleteData;
+    close();
+    handlers.onComplete(data);
+  });
+
+  es.addEventListener("error-event", (e) => {
+    const data = JSON.parse((e as MessageEvent).data) as { error?: string };
+    close();
+    handlers.onError(data.error ?? "Error desconocido");
+  });
+
+  es.onerror = () => {
+    // EventSource auto-reconecta ante errores transitorios; recién tras una
+    // espera se da el job por perdido, para no cortar uno que está por terminar.
+    if (settled) return;
+    lostTimer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      es.close();
+      handlers.onError("Conexión perdida con el servidor");
+    }, 5000);
+  };
+
+  return close;
+}
+
 /** Panel principal para lanzar exports de módulos con progreso en tiempo real vía SSE. */
 export function ExportPanel({ configError }: { configError: string | null }) {
+  const router = useRouter();
   const modules = ["all", "auth", "databases", "storage"];
   const [loading, setLoading] = useState(false);
   const [progress, setProgress] = useState<JobProgress | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [activeModule, setActiveModule] = useState<string | null>(null);
-  const esRef = useRef<EventSource | null>(null);
-  const runningRef = useRef(false);
+  const [selectedModule, setSelectedModule] = useState<string>("all");
+  const [projects, setProjects] = useState<ProjectOption[]>([]);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [batchRunning, setBatchRunning] = useState(false);
+  const [batchRows, setBatchRows] = useState<BatchRow[] | null>(null);
+  const [batchSummary, setBatchSummary] = useState<BatchSummaryState | null>(null);
 
+  const legacyCloseRef = useRef<(() => void) | null>(null);
+  const batchClosesRef = useRef<Array<() => void>>([]);
+  const batchRowsRef = useRef<BatchRow[]>([]);
+
+  // El modo multi-proyecto (picker + batch) se activa SOLO con 2 o más
+  // proyectos registrados: con el único default (env legacy, el caso de hoy)
+  // el panel queda EXACTAMENTE como siempre — botones de módulo con disparo
+  // directo y redirect al completar (plan 9.3, criterio de aceptación F1).
+  const multiProject = projects.length >= 2;
+  const busy = loading || batchRunning;
+
+  // Registro de proyectos en SILENCIO: si falla o no hay proyectos, el panel
+  // queda exactamente como hoy (export único del proyecto default por env).
   useEffect(() => {
+    let cancelled = false;
+    async function loadProjects() {
+      try {
+        const res = await fetch("/api/projects", { credentials: "same-origin", cache: "no-store" });
+        if (!res.ok) return;
+        const data = (await res.json()) as { projects: ProjectOption[] };
+        if (cancelled) return;
+        setProjects(data.projects);
+        setSelectedIds(data.projects.map((project) => project.id));
+      } catch {
+        // Silencioso: comportamiento legacy intacto.
+      }
+    }
+    void loadProjects();
     return () => {
-      esRef.current?.close();
+      cancelled = true;
     };
   }, []);
 
+  // Cierre total de streams al desmontar (legacy + todos los hijos del batch).
+  useEffect(() => {
+    return () => {
+      legacyCloseRef.current?.();
+      for (const close of batchClosesRef.current) close();
+      batchClosesRef.current = [];
+    };
+  }, []);
+
+  function closeLegacyStream() {
+    legacyCloseRef.current?.();
+    legacyCloseRef.current = null;
+  }
+
+  function closeAllBatchStreams() {
+    for (const close of batchClosesRef.current) close();
+    batchClosesRef.current = [];
+  }
+
+  /** Flujo LEGACY: un solo export del proyecto default, con redirect al completar. */
   async function startExport(module: string) {
     if (configError !== null || loading) return;
 
-    if (esRef.current) {
-      esRef.current.close();
-      esRef.current = null;
-    }
+    closeLegacyStream();
 
     setLoading(true);
-    runningRef.current = true;
-    setActiveModule(module);
+    setSelectedModule(module);
     setProgress(null);
     setErrorMsg(null);
 
@@ -89,59 +188,140 @@ export function ExportPanel({ configError }: { configError: string | null }) {
 
       const data = (await res.json()) as { jobId: string };
 
-      const es = new EventSource(`/api/jobs/${data.jobId}/stream`);
-      esRef.current = es;
-
-      es.addEventListener("progress", (e) => {
-        const msg = e as MessageEvent;
-        const p = JSON.parse(msg.data) as JobProgress;
-        setProgress(p);
-      });
-
-      es.addEventListener("complete", (e) => {
-        const msg = e as MessageEvent;
-        const p = JSON.parse(msg.data) as { redirectUrl: string };
-        es.close();
-        esRef.current = null;
-        runningRef.current = false;
-        setLoading(false);
-        window.location.href = p.redirectUrl;
-      });
-
-      es.addEventListener("error-event", (e) => {
-        const msg = e as MessageEvent;
-        const p = JSON.parse(msg.data) as { error: string };
-        es.close();
-        esRef.current = null;
-        runningRef.current = false;
-        setLoading(false);
-        setErrorMsg(p.error);
-      });
-
-      es.onerror = () => {
-        // Don't close - let EventSource auto-reconnect for transient errors.
-        // If the job is already complete, the server will close the connection.
-        // Show error only after a delay to allow reconnection.
-        if (!esRef.current) return;
-        setTimeout(() => {
-          if (esRef.current === es && runningRef.current) {
-            es.close();
-            esRef.current = null;
-            runningRef.current = false;
-            setLoading(false);
-            setErrorMsg("Conexión perdida con el servidor");
+      legacyCloseRef.current = openJobStream(data.jobId, {
+        onProgress: (p) => {
+          setProgress(p);
+        },
+        onComplete: (p) => {
+          legacyCloseRef.current = null;
+          setLoading(false);
+          if (typeof p.redirectUrl === "string") {
+            window.location.href = p.redirectUrl;
           }
-        }, 5000);
-      };
+        },
+        onError: (error) => {
+          legacyCloseRef.current = null;
+          setLoading(false);
+          setErrorMsg(error);
+        },
+      });
     } catch (err) {
-      runningRef.current = false;
       setLoading(false);
       setErrorMsg(err instanceof Error ? err.message : "Error desconocido.");
     }
   }
 
+  /** Actualiza una fila del batch; al terminalizar todos los hijos, resume y refresca el catálogo. */
+  function applyBatchUpdate(jobId: string, patch: Partial<BatchRow>) {
+    const next = batchRowsRef.current.map((row) =>
+      row.jobId === jobId ? { ...row, ...patch } : row,
+    );
+    batchRowsRef.current = next;
+    setBatchRows(next);
+
+    if (next.length > 0 && next.every((row) => row.status === "done" || row.status === "failed")) {
+      const done = next.filter((row) => row.status === "done").length;
+      setBatchSummary({ done, failed: next.length - done });
+      setBatchRunning(false);
+      closeAllBatchStreams();
+      // Refresca los server components (catálogo de backups) sin perder el estado del panel.
+      router.refresh();
+    }
+  }
+
+  /** Flujo BATCH: un job hijo por proyecto, un EventSource por hijo, sin redirect. */
+  async function startBatch(module: string) {
+    if (configError !== null || busy || selectedIds.length === 0) return;
+
+    closeLegacyStream();
+    closeAllBatchStreams();
+
+    setBatchRunning(true);
+    setBatchSummary(null);
+    setBatchRows(null);
+    batchRowsRef.current = [];
+    setErrorMsg(null);
+    setProgress(null);
+
+    try {
+      const csrfMeta = document.querySelector('meta[name="csrf-token"]');
+      const csrfToken = csrfMeta?.getAttribute("content") ?? "";
+
+      const res = await fetch("/api/export/batch", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-csrf-token": csrfToken,
+        },
+        body: JSON.stringify({ projectIds: selectedIds, module }),
+        credentials: "same-origin",
+      });
+
+      if (!res.ok) {
+        throw new Error(await toFriendlyApiError(res, "No se pudo iniciar el batch."));
+      }
+
+      const data = (await res.json()) as BatchResponse;
+
+      const rows: BatchRow[] = data.jobs.map((job) => ({
+        jobId: job.jobId,
+        name: job.name,
+        status: "queued",
+        percent: 0,
+      }));
+      batchRowsRef.current = rows;
+      setBatchRows(rows);
+
+      for (const job of data.jobs) {
+        const close = openJobStream(job.jobId, {
+          onProgress: (p) => {
+            // El status del evento distingue "pending" (en cola, esperando un
+            // slot del semáforo de concurrencia) de "running" (export activo):
+            // así la protección de rate limit es visible fila por fila.
+            applyBatchUpdate(job.jobId, {
+              status: p.status === "running" ? "running" : "queued",
+              percent: p.percent,
+              phase: p.phase,
+            });
+          },
+          onComplete: () => {
+            applyBatchUpdate(job.jobId, { status: "done", percent: 100 });
+          },
+          onError: (error) => {
+            applyBatchUpdate(job.jobId, { status: "failed", error });
+          },
+        });
+        batchClosesRef.current.push(close);
+      }
+    } catch (err) {
+      setBatchRunning(false);
+      setErrorMsg(err instanceof Error ? err.message : "Error desconocido.");
+    }
+  }
+
+  function toggleProject(id: string) {
+    setSelectedIds((prev) =>
+      prev.includes(id) ? prev.filter((existing) => existing !== id) : [...prev, id],
+    );
+  }
+
+  function selectAllProjects() {
+    setSelectedIds(projects.map((project) => project.id));
+  }
+
+  function clearProjects() {
+    setSelectedIds([]);
+  }
+
   const isFailed = errorMsg !== null;
   const isComplete = progress?.status === "completed";
+
+  const ctaLabel =
+    selectedIds.length === 0
+      ? "Backupear proyectos"
+      : selectedIds.length === 1
+        ? "Backupear proyecto"
+        : `Backupear ${selectedIds.length} proyectos`;
 
   return (
     <div className="rounded-[2rem] border border-white/10 bg-white/[0.07] p-6 shadow-2xl shadow-black/30 backdrop-blur-xl">
@@ -150,7 +330,7 @@ export function ExportPanel({ configError }: { configError: string | null }) {
           <p className="text-sm font-semibold tracking-[0.24em] text-emerald-200 uppercase">Acciones</p>
           <h2 className="mt-3 text-2xl font-black text-white">Nuevo export</h2>
         </div>
-        {loading && (
+        {busy && (
           <div className="flex items-center gap-2 rounded-full border border-emerald-300/30 bg-emerald-300/10 px-3 py-1.5 text-xs font-bold text-emerald-200">
             <div className="h-2 w-2 animate-pulse rounded-full bg-emerald-400" />
             En curso
@@ -170,17 +350,45 @@ export function ExportPanel({ configError }: { configError: string | null }) {
         Cada accion escribe en <code className="rounded bg-slate-800/60 px-1.5 py-0.5 font-mono text-xs">BACKUP_OUTPUT_DIR</code> y genera manifest, checksums y logs.
       </p>
 
-      <div className="mt-6 grid grid-cols-2 gap-3">
+      {multiProject && (
+        <div className="mt-6">
+          <ProjectPicker
+            projects={projects}
+            selected={selectedIds}
+            onToggle={toggleProject}
+            onSelectAll={selectAllProjects}
+            onClear={clearProjects}
+            disabled={busy || configError !== null}
+          />
+        </div>
+      )}
+
+      {multiProject && (
+        <p className="mt-6 text-xs font-semibold tracking-wider text-slate-400 uppercase">Módulo</p>
+      )}
+
+      <div className={`grid grid-cols-2 gap-3 ${multiProject ? "mt-3" : "mt-6"}`}>
         {modules.map((m) => {
-          const isActive = loading && activeModule === m;
+          // Con proyectos registrados los botones eligen el módulo del batch;
+          // sin proyectos conservan el disparo legacy de hoy.
+          const isActive = multiProject
+            ? selectedModule === m
+            : loading && selectedModule === m;
 
           return (
             <button
               key={m}
               type="button"
               data-module={m}
-              onClick={() => startExport(m)}
-              disabled={configError !== null || loading}
+              aria-pressed={multiProject ? selectedModule === m : undefined}
+              onClick={() => {
+                if (multiProject) {
+                  setSelectedModule(m);
+                } else {
+                  void startExport(m);
+                }
+              }}
+              disabled={configError !== null || busy}
               className={`group relative h-16 w-full overflow-hidden rounded-2xl border px-4 text-sm font-bold transition ${
                 isActive
                   ? "border-emerald-300/60 bg-emerald-300/15 text-emerald-200"
@@ -210,7 +418,7 @@ export function ExportPanel({ configError }: { configError: string | null }) {
                 )}
                 <span className="leading-tight">{MODULE_LABELS[m] ?? m}</span>
               </span>
-              {isActive && (
+              {!multiProject && isActive && (
                 <div className="absolute bottom-0 left-0 right-0 h-0.5 bg-emerald-400/50">
                   <div className="h-full origin-left animate-pulse bg-emerald-400" style={{ width: `${progress?.percent ?? 0}%` }} />
                 </div>
@@ -219,6 +427,31 @@ export function ExportPanel({ configError }: { configError: string | null }) {
           );
         })}
       </div>
+
+      {batchRows !== null && (
+        <div className="mt-5">
+          <BatchProgress rows={batchRows} />
+        </div>
+      )}
+
+      {batchSummary !== null && (
+        <div
+          role="status"
+          className={`mt-4 rounded-2xl border p-4 ${
+            batchSummary.failed === 0
+              ? "border-emerald-300/30 bg-emerald-300/10 text-emerald-100"
+              : "border-amber-300/30 bg-amber-300/10 text-amber-100"
+          }`}
+        >
+          <p className="text-sm font-bold">
+            {batchSummary.done} listo{batchSummary.done === 1 ? "" : "s"} · {batchSummary.failed} fallido
+            {batchSummary.failed === 1 ? "" : "s"}
+          </p>
+          <p className="mt-1 text-xs opacity-80">
+            El catálogo de backups se actualizó. Revisá el historial para ver el resultado por proyecto.
+          </p>
+        </div>
+      )}
 
       {(loading || progress) && !isFailed && (
         <div
@@ -276,6 +509,32 @@ export function ExportPanel({ configError }: { configError: string | null }) {
             <p className="text-sm font-bold text-red-200">Export fallido</p>
             <p className="mt-0.5 text-xs text-red-300/80">{errorMsg}</p>
           </div>
+        </div>
+      )}
+
+      {multiProject && (
+        <div className="sticky bottom-0 z-20 -mx-6 -mb-6 mt-6 rounded-b-[2rem] border-t border-white/10 bg-slate-950/85 px-6 pt-4 pb-[calc(1rem_+_env(safe-area-inset-bottom))] backdrop-blur-xl lg:static lg:mx-0 lg:mb-0 lg:rounded-none lg:border-0 lg:bg-transparent lg:px-0 lg:pt-0 lg:pb-0 lg:backdrop-blur-none">
+          <button
+            type="button"
+            onClick={() => void startBatch(selectedModule)}
+            disabled={configError !== null || busy || selectedIds.length === 0}
+            className="flex h-12 w-full items-center justify-center gap-2 rounded-2xl bg-emerald-300 px-4 text-sm font-black text-slate-950 transition hover:bg-emerald-200 disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            {batchRunning ? (
+              <>
+                <span className="h-4 w-4 animate-spin rounded-full border-2 border-slate-950 border-t-transparent" aria-hidden="true" />
+                Backupeando…
+              </>
+            ) : (
+              <>
+                <span aria-hidden="true">⤓</span>
+                {ctaLabel}
+              </>
+            )}
+          </button>
+          {selectedIds.length === 0 && !batchRunning && (
+            <p className="mt-2 text-center text-xs text-slate-400">Elegí al menos un proyecto</p>
+          )}
         </div>
       )}
     </div>

@@ -86,6 +86,9 @@ export const jobProgressSchema = z.object({
   finishedAt: z.string(),
   result: z.unknown().optional(),
   error: z.string().optional(),
+  // TRINITY Fase 1: proyecto del registro al que pertenece el job (opcional;
+  // los job files viejos sin el campo siguen parseando).
+  projectRef: z.string().min(1).optional(),
 });
 
 /**
@@ -104,6 +107,8 @@ export type JobProgress = {
   finishedAt: string;
   result?: unknown;
   error?: string | undefined;
+  /** TRINITY Fase 1: id del proyecto del registro al que pertenece el job. */
+  projectRef?: string | undefined;
 };
 
 function resolveJobsDir(): string {
@@ -209,6 +214,7 @@ export async function createJob(jobId: string, type: "import" | "export"): Promi
     detail: "",
     startedAt: new Date().toISOString(),
     finishedAt: "",
+    projectRef: undefined,
   };
   await writeJob(job);
   logger.info({ jobId, type }, "Job created");

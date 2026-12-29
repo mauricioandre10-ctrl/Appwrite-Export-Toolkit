@@ -171,6 +171,17 @@ describe("job-streamer", () => {
       expect(exportBackupMock).not.toHaveBeenCalled();
       expect(importBackupMock).not.toHaveBeenCalled();
       expect(events).toContain("progress");
+
+      // TRINITY F1: el evento progress lleva el status del job para que el
+      // cliente distinga "en cola" (pending, esperando slot del semáforo) de
+      // "corriendo" (running) en los batches multi-proyecto. La emisión
+      // inicial se deduplica contra startJob: el primer evento llega en el
+      // primer CAMBIO (pending→running), no al abrir el stream.
+      const progressPayloads = payloads.filter((_, i) => events[i] === "progress") as Array<{ status?: string }>;
+      expect(progressPayloads.length).toBeGreaterThan(0);
+      expect(progressPayloads.every((p) => typeof p.status === "string")).toBe(true);
+      expect(progressPayloads.some((p) => p.status === "running")).toBe(true);
+
       const complete = lastPayloadOf("complete") as { redirectUrl: string } | undefined;
       expect(complete?.redirectUrl).toContain("exported=bkp_ext");
     });

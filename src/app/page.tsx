@@ -12,6 +12,7 @@ import { validateBackup } from "@/server/validators/backup-validator";
 import { deleteBackup, deleteBackupBatch, getBackupDeletionInfo, formatBytes } from "@/server/backups/delete-catalog";
 import { ExportPanel } from "@/components/export-panel";
 import { ImportPanel } from "@/components/import-panel";
+import { ProjectsPanel } from "@/components/projects-panel";
 import { SchedulesPanel } from "@/components/schedules-panel";
 import { BackupWarnings } from "@/components/backup-warnings";
 import { PasswordInput } from "./password-input";
@@ -138,8 +139,14 @@ function DashboardShell({
   csrfToken?: string | null | undefined;
 }) {
   const latest = backups[0];
-  const activeTab: "export" | "import" | "schedules" =
-    params?.tab === "import" ? "import" : params?.tab === "schedules" ? "schedules" : "export";
+  const activeTab: "export" | "import" | "schedules" | "projects" =
+    params?.tab === "projects"
+      ? "projects"
+      : params?.tab === "import"
+        ? "import"
+        : params?.tab === "schedules"
+          ? "schedules"
+          : "export";
 
   return (
     <main className="min-h-screen bg-[#071015] text-slate-50">
@@ -169,6 +176,8 @@ function DashboardShell({
           <ImportSection backups={backups} configError={configError} params={params} />
         ) : activeTab === "schedules" ? (
           <SchedulesSection />
+        ) : activeTab === "projects" ? (
+          <ProjectsSection />
         ) : (
           <ExportSection backups={backups} latest={latest} configError={configError} csrfToken={csrfToken} />
         )}
@@ -191,13 +200,25 @@ function DashboardShell({
   );
 }
 
-/** Barra de navegacion por tabs: Export, Schedules e Import. */
-function AppBar({ activeTab }: { activeTab: "export" | "import" | "schedules" }) {
+/** Barra de navegacion por tabs: Proyectos, Export, Schedules e Import. */
+function AppBar({ activeTab }: { activeTab: "export" | "import" | "schedules" | "projects" }) {
   return (
-    <nav className="mt-5 flex gap-1 rounded-2xl border border-white/10 bg-white/[0.04] p-1">
+    <nav className="mt-5 flex gap-1 overflow-x-auto rounded-2xl border border-white/10 bg-white/[0.04] p-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+      <Link
+        href="/?tab=projects"
+        className={`shrink-0 whitespace-nowrap rounded-xl px-5 py-3 text-center text-sm font-bold transition lg:flex-1 ${
+          activeTab === "projects"
+            ? "bg-amber-300 text-slate-950"
+            : "text-slate-300 hover:bg-white/10"
+        }`}
+      >
+        <span className="flex items-center justify-center gap-2">
+          <ProjectsIcon /> Proyectos
+        </span>
+      </Link>
       <Link
         href="/?tab=export"
-        className={`flex-1 rounded-xl px-5 py-3 text-center text-sm font-bold transition ${
+        className={`shrink-0 whitespace-nowrap rounded-xl px-5 py-3 text-center text-sm font-bold transition lg:flex-1 ${
           activeTab === "export"
             ? "bg-emerald-300 text-slate-950"
             : "text-slate-300 hover:bg-white/10"
@@ -209,7 +230,7 @@ function AppBar({ activeTab }: { activeTab: "export" | "import" | "schedules" })
       </Link>
       <Link
         href="/?tab=schedules"
-        className={`flex-1 rounded-xl px-5 py-3 text-center text-sm font-bold transition ${
+        className={`shrink-0 whitespace-nowrap rounded-xl px-5 py-3 text-center text-sm font-bold transition lg:flex-1 ${
           activeTab === "schedules"
             ? "bg-violet-300 text-slate-950"
             : "text-slate-300 hover:bg-white/10"
@@ -221,7 +242,7 @@ function AppBar({ activeTab }: { activeTab: "export" | "import" | "schedules" })
       </Link>
       <Link
         href="/?tab=import"
-        className={`flex-1 rounded-xl px-5 py-3 text-center text-sm font-bold transition ${
+        className={`shrink-0 whitespace-nowrap rounded-xl px-5 py-3 text-center text-sm font-bold transition lg:flex-1 ${
           activeTab === "import"
             ? "bg-sky-300 text-slate-950"
             : "text-slate-300 hover:bg-white/10"
@@ -238,6 +259,11 @@ function AppBar({ activeTab }: { activeTab: "export" | "import" | "schedules" })
 /** Wrapper del panel de programacion de backups. */
 function SchedulesSection() {
   return <SchedulesPanel />;
+}
+
+/** Wrapper de la seccion de registro de proyectos (datos traídos por el panel). */
+function ProjectsSection() {
+  return <ProjectsPanel />;
 }
 
 /** Seccion de exportacion: metricas del ultimo backup, panel de export y historial. */
@@ -873,6 +899,16 @@ function ScheduleIcon() {
     <svg className="size-4" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
       <circle cx="8" cy="9" r="6" />
       <path d="M8 6v3l2 1.5M5 2v2M11 2v2" />
+    </svg>
+  );
+}
+
+/** Icono SVG de proyectos (prisma/cubo apilado). */
+function ProjectsIcon() {
+  return (
+    <svg className="size-4" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M8 1.5 14 4.75v6.5L8 14.5 2 11.25v-6.5L8 1.5Z" />
+      <path d="M2 4.75 8 8l6-3.25M8 8v6.5" />
     </svg>
   );
 }
