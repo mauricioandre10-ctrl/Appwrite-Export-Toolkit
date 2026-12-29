@@ -1,5 +1,5 @@
 import fs from "node:fs/promises";
-import { accessSync, constants, mkdirSync, readFileSync } from "node:fs";
+import { accessSync, constants, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { randomBytes } from "node:crypto";
@@ -14,20 +14,29 @@ import { logger } from "../utils/logger";
  *
  * - Expiración deslizante de 8 horas: cada validación exitosa renueva el TTL.
  * - Logout llama a {@link destroySession} y revoca la sesión de verdad.
- * - DURABILIDAD: las sesiones se persisten en `<data-dir>/.sessions/sessions.json`
- *   (escritura atómica tmp+rename, permisos 0600) para sobrevivir reinicios del
- *   proceso (redeploys en Dokploy). Antes el store era solo-en-memoria y cada
- *   redeploy desconectaba a todos los usuarios: la cookie vieja devolvía 401 en
- *   cada API y el cliente redirigía al login con "sesión expirada", aunque la
- *   causa real fuera el reinicio del contenedor.
- * - El Map en memoria sigue siendo la fuente de verdad para lecturas
- *   sincrónicas (`isValidSessionToken` es sync y se usa en server components y
- *   route handlers); la carga desde disco es sincrónica al importar el módulo
- *   (las sesiones están listas antes de la primera request) y las escrituras
- *   son asíncronas con debounce de 1s (el sliding TTL refrescaría una entrada
- *   por request; el debounce limita el I/O).
- * - Una sola réplica: el archivo no se comparte entre procesos ni réplicas
- *   (Dokploy despliega una sola réplica).
+ *
+ * ARQUITECTURA (diseño disk-authoritative): en Next 16 las route handlers y
+ * los server components/actions NO comparten la instancia del módulo (dos Maps
+ * en memoria separados dentro del mismo proceso). Síntoma en producción
+ * (logs 2026-12-29 13:07): el login creaba la sesión y la página la veía, pero
+ * `POST /api/export` devolvía 401 dos segundos después con la misma cookie.
+ * Por eso el estado compartido es el DISCO (`<data-dir>/.sessions/sessions.json`,
+ * misma convención de dirs que `.jobs`/`.schedules`), no el Map:
+ *
+ * - `createSession`/`destroySession` escriben el archivo de forma SÍNCRONA
+ *   (tmp + rename, permisos 0600): el cambio es visible para las demás
+ *   instancias antes de que el redirect del login llegue al navegador.
+ * - Cada `isValidSessionToken` hace un `statSync` barato del archivo; si el
+ *   mtime/tamaño cambiaron, recarga el Map desde disco. Las instancias se
+ *   sincronizan en la siguiente request (login/logout/creación se propagan).
+ * - El sliding TTL se persiste con debounce async (1s) para no escribir disco
+ *   en cada request; la propagación de esos refrescos es tolerante (solo
+ *   alargan expiraciones, y cualquier validación las vuelve a refrescar).
+ * - Los tokens jamás se loguean; archivo corrupto → warn + store tal cual
+ *   (el próximo write lo repara; se actualiza el mtime cache para no spamear).
+ * - Límite conocido: una sola réplica. Con dos contenedores sobre el mismo
+ *   volumen, los writes concurrentes son last-writer-wins (aceptable: Dokploy
+ *   despliega una réplica).
  */
 
 /** Nombre del directorio de sesiones dentro del data dir (como `.jobs`/`.schedules`). */
@@ -42,7 +51,7 @@ const SESSION_TTL_MS = 8 * 60 * 60 * 1000;
 /** Tope de sesiones concurrentes (protección de memoria). */
 const MAX_SESSIONS = 10_000;
 
-/** Debounce de las escrituras asíncronas a disco. */
+/** Debounce de las escrituras async del sliding TTL. */
 const PERSIST_DEBOUNCE_MS = 1_000;
 
 type SessionEntry = {
@@ -51,7 +60,7 @@ type SessionEntry = {
   ttlMs: number;
 };
 
-/** Schema del archivo sessions.json: un archivo corrupto → store vacío + warn. */
+/** Schema del archivo sessions.json: un archivo corrupto → warn + store actual. */
 const sessionsFileSchema = z.record(
   z.string(),
   z.object({ user: z.string(), expiresAt: z.number(), ttlMs: z.number() }),
@@ -60,8 +69,11 @@ const sessionsFileSchema = z.record(
 const sessions = new Map<string, SessionEntry>();
 
 let cachedDir: string | null = null;
-let loaded = false;
 let persistTimer: ReturnType<typeof setTimeout> | null = null;
+
+/** Mtime/tamaño de la última lectura del archivo (detección de cambios entre instancias). */
+let lastMtimeMs = -1;
+let lastSize = -1;
 
 /**
  * Indica si la persistencia en disco está activa. Override explícito con
@@ -124,51 +136,79 @@ function resolveSessionsDir(): string | null {
   }
 }
 
+/** Stat del archivo de sesiones; null si no existe (o no se puede leer). */
+function statSessionsFile(file: string): { mtimeMs: number; size: number } | null {
+  try {
+    const st = statSync(file);
+    return { mtimeMs: st.mtimeMs, size: st.size };
+  } catch {
+    return null;
+  }
+}
+
 /**
- * Carga sincrónica de sessions.json al importar el módulo (una sola vez por
- * instancia). Las sesiones quedan disponibles antes de la primera request;
- * un archivo inexistente (primer arranque) o corrupto deja el store vacío.
+ * Recarga el Map desde el archivo (síncrono) y actualiza la caché de
+ * mtime/tamaño. Archivo ausente → store vacío; corrupto → warn + caché
+ * actualizada (no se reintenta el parse hasta el próximo cambio).
  */
-function loadFromDisk(): void {
-  if (loaded) return;
-  loaded = true;
-
-  if (!persistenceEnabled()) return;
-
+function reloadFromDisk(): void {
   const dir = resolveSessionsDir();
   if (dir === null) return;
 
   const file = path.join(dir, SESSIONS_FILENAME);
-  let raw: string;
-  try {
-    raw = readFileSync(file, "utf8");
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
-      logger.warn(
-        { err: err instanceof Error ? err.message : String(err) },
-        "Could not read sessions file; starting with empty store",
-      );
-    }
-    return; // ENOENT: primer arranque, aún no hay archivo.
+  const st = statSessionsFile(file);
+  if (st === null) {
+    // El archivo ya no existe (borrado externo): store vacío.
+    sessions.clear();
+    lastMtimeMs = -1;
+    lastSize = -1;
+    return;
   }
 
   try {
+    const raw = readFileSync(file, "utf8");
     const parsed = sessionsFileSchema.safeParse(JSON.parse(raw));
     if (!parsed.success) {
-      logger.warn("Sessions file is corrupt; starting with empty store");
+      logger.warn("Sessions file is corrupt; keeping current store until next write");
+      lastMtimeMs = st.mtimeMs;
+      lastSize = st.size;
       return;
     }
     const now = Date.now();
-    let count = 0;
+    sessions.clear();
     for (const [token, entry] of Object.entries(parsed.data)) {
       if (now <= entry.expiresAt && sessions.size < MAX_SESSIONS) {
         sessions.set(token, entry);
-        count += 1;
       }
     }
-    logger.info({ dir, count }, "Sessions loaded from disk");
+    lastMtimeMs = st.mtimeMs;
+    lastSize = st.size;
   } catch {
-    logger.warn("Sessions file is not valid JSON; starting with empty store");
+    logger.warn("Sessions file is not valid JSON; keeping current store until next write");
+    lastMtimeMs = st.mtimeMs;
+    lastSize = st.size;
+  }
+}
+
+/**
+ * Barato stat por request: si el archivo cambió (otra instancia creó/revocó
+ * una sesión, o wrote un slide), recarga el Map. Es el mecanismo que mantiene
+ * sincronizadas las distintas instancias del módulo (route handlers vs
+ * server components/actions) sin depender de compartir memoria.
+ */
+function refreshIfChanged(): void {
+  if (!persistenceEnabled()) return;
+  const dir = resolveSessionsDir();
+  if (dir === null) return;
+
+  const file = path.join(dir, SESSIONS_FILENAME);
+  const st = statSessionsFile(file);
+  if (st === null) {
+    if (lastMtimeMs !== -1) reloadFromDisk(); // había contenido y desapareció
+    return;
+  }
+  if (st.mtimeMs !== lastMtimeMs || st.size !== lastSize) {
+    reloadFromDisk();
   }
 }
 
@@ -197,32 +237,66 @@ function evictOldestIfNeeded(): void {
   }
 }
 
-/**
- * Escritura atómica del store a disco: archivo tmp (permisos 0600, solo el
- * owner puede leer los tokens) + rename. Nunca deja un archivo a medio
- * escribir; los tokens jamás se loguean.
- */
-async function persistToDisk(): Promise<void> {
-  const dir = resolveSessionsDir();
-  if (dir === null) return;
-
+/** Serializa el Map (descartando expiradas) al objeto del archivo. */
+function serializeSessions(): Record<string, SessionEntry> {
   const now = Date.now();
   const data: Record<string, SessionEntry> = {};
   for (const [token, entry] of sessions) {
     if (now <= entry.expiresAt) data[token] = entry;
   }
+  return data;
+}
 
-  const tmp = path.join(dir, `${SESSIONS_FILENAME}.tmp`);
+/**
+ * Escritura SÍNCRONA y atómica (tmp 0600 + rename) usada en login/logout:
+ * el cambio debe ser visible para las demás instancias del módulo antes de
+ * que el navegador reciba el redirect. Bloquea el event loop ~1ms; aceptable
+ * porque login/logout son raros.
+ */
+function flushSyncNow(): void {
+  if (!persistenceEnabled()) return;
+  const dir = resolveSessionsDir();
+  if (dir === null) return;
+
   const file = path.join(dir, SESSIONS_FILENAME);
+  const tmp = path.join(dir, `${SESSIONS_FILENAME}.tmp`);
   try {
-    await fs.writeFile(tmp, JSON.stringify(data), { mode: 0o600 });
-    await fs.rename(tmp, file);
+    writeFileSync(tmp, JSON.stringify(serializeSessions()), { mode: 0o600 });
+    renameSync(tmp, file);
+    const st = statSessionsFile(file);
+    if (st !== null) {
+      lastMtimeMs = st.mtimeMs;
+      lastSize = st.size;
+    }
   } catch (err) {
     logger.error({ err: err instanceof Error ? err.message : String(err) }, "Session persistence failed");
   }
 }
 
-/** Programa un flush con debounce (una escritura como máximo cada PERSIST_DEBOUNCE_MS). */
+/**
+ * Escritura asíncrona (debounce) para los slides del TTL: una escritura como
+ * máximo cada PERSIST_DEBOUNCE_MS aunque haya activity sostenida.
+ */
+async function persistToDisk(): Promise<void> {
+  const dir = resolveSessionsDir();
+  if (dir === null) return;
+
+  const file = path.join(dir, SESSIONS_FILENAME);
+  const tmp = path.join(dir, `${SESSIONS_FILENAME}.tmp`);
+  try {
+    await fs.writeFile(tmp, JSON.stringify(serializeSessions()), { mode: 0o600 });
+    await fs.rename(tmp, file);
+    const st = statSessionsFile(file);
+    if (st !== null) {
+      lastMtimeMs = st.mtimeMs;
+      lastSize = st.size;
+    }
+  } catch (err) {
+    logger.error({ err: err instanceof Error ? err.message : String(err) }, "Session persistence failed");
+  }
+}
+
+/** Programa un flush async con debounce (para slides del TTL). */
 function schedulePersist(): void {
   if (!persistenceEnabled() || persistTimer !== null) return;
   persistTimer = setTimeout(() => {
@@ -238,8 +312,8 @@ export type CreateSessionOptions = {
 
 /**
  * Creates a new session for `user` and returns its opaque random token.
- * The token must be stored in the session cookie; the mapping lives here
- * (en memoria + persistido en disco con debounce).
+ * The token must be stored in the session cookie; el estado compartido vive en
+ * el archivo (flush síncrono) y el Map es la caché local de cada instancia.
  *
  * @param user - Authenticated user name.
  * @param options - Optional overrides (e.g. custom TTL for tests).
@@ -251,7 +325,7 @@ export function createSession(user: string, options: CreateSessionOptions = {}):
   const token = randomBytes(32).toString("base64url");
   const ttlMs = options.ttlMs ?? SESSION_TTL_MS;
   sessions.set(token, { user, expiresAt: Date.now() + ttlMs, ttlMs });
-  schedulePersist();
+  flushSyncNow();
   logger.info({ user }, "Session created");
   return token;
 }
@@ -259,6 +333,9 @@ export function createSession(user: string, options: CreateSessionOptions = {}):
 /**
  * Validates a session token: it must exist in the store and not be expired.
  * A successful validation slides (refreshes) the expiry by the session's TTL.
+ * Antes de consultar el Map se hace refreshIfChanged() (stat barato) para que
+ * las sesiones creadas/revocadas por OTRA instancia del módulo (p. ej. el
+ * login en server actions vs route handlers) sean visibles de inmediato.
  *
  * @param token - Session token from the cookie (may be undefined).
  * @returns true if the session is valid.
@@ -267,6 +344,7 @@ export function isValidSessionToken(token: string | undefined): boolean {
   if (!token) {
     return false;
   }
+  refreshIfChanged();
   const entry = sessions.get(token);
   if (!entry) {
     return false;
@@ -285,7 +363,8 @@ export function isValidSessionToken(token: string | undefined): boolean {
 
 /**
  * Revokes a session for real (logout). Subsequent validations of the token fail.
- * La revocación se persiste para que sobreviva a un reinicio posterior.
+ * La revocación se persiste de forma síncrona para que las demás instancias
+ * (route handlers) la vean en su siguiente request.
  *
  * @param token - Session token to destroy (may be undefined).
  */
@@ -295,15 +374,15 @@ export function destroySession(token: string | undefined): void {
   }
   const existed = sessions.delete(token);
   if (existed) {
-    schedulePersist();
+    flushSyncNow();
     logger.info("Session destroyed");
   }
 }
 
 /**
  * Hook de test (convención `_` como `_jobLockCount` en progress-store):
- * flush inmediato de las escrituras pendientes, cancelando el debounce.
- * No-op si la persistencia está desactivada.
+ * flush inmediato de los slides pendientes (cancela el debounce). No-op si la
+ * persistencia está desactivada.
  */
 export function _persistSessionsNow(): Promise<void> {
   if (persistTimer !== null) {
@@ -314,6 +393,8 @@ export function _persistSessionsNow(): Promise<void> {
   return persistToDisk();
 }
 
-// Carga diferida al importar el módulo: las sesiones persistidas están
-// disponibles antes de que el primer request valide su cookie.
-loadFromDisk();
+// Carga inicial al importar el módulo: puebla el Map con las sesiones
+// persistidas (sobreviven reinicios y redeploys) y fija la caché de mtime.
+if (persistenceEnabled()) {
+  reloadFromDisk();
+}

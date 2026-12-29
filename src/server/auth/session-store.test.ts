@@ -145,4 +145,43 @@ describe("session-store persistence (SESSION_PERSIST)", () => {
     await mod._persistSessionsNow();
     mod.destroySession(token);
   });
+
+  // Regresión del bug de producción (logs 2026-12-29 13:07): Next 16 ejecuta
+  // route handlers y server components/actions con instancias SEPARADAS del
+  // módulo. El login creaba la sesión en una instancia y las API routes (otra
+  // instancia, importada antes del login) devolvían 401 para siempre. El fix
+  // hace que el disco sea la fuente de verdad: la instancia B debe ver la
+  // sesión de A sin re-importarse (refresh por mtime en cada validación).
+  it("two module instances share sessions through disk (multi-registry runtime)", async () => {
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "sessions-multi-"));
+    const prevDir = process.env.BACKUP_OUTPUT_DIR;
+    const prevPersist = process.env.SESSION_PERSIST;
+    process.env.BACKUP_OUTPUT_DIR = tempDir;
+    process.env.SESSION_PERSIST = "1";
+    vi.resetModules();
+    try {
+      // Instancia "B" (lado route handlers): se importa ANTES del login → vacía.
+      const second = await import("./session-store");
+      expect(second.isValidSessionToken("nope")).toBe(false);
+
+      // Instancia "A" (lado login/página): nueva instancia + login.
+      vi.resetModules();
+      const first = await import("./session-store");
+      const token = first.createSession("admin");
+
+      // B ve la sesión de A sin re-importarse (flush síncrono + refresh mtime).
+      expect(second.isValidSessionToken(token)).toBe(true);
+
+      // El logout de A se propaga a B.
+      first.destroySession(token);
+      expect(second.isValidSessionToken(token)).toBe(false);
+    } finally {
+      vi.resetModules();
+      if (prevDir === undefined) delete process.env.BACKUP_OUTPUT_DIR;
+      else process.env.BACKUP_OUTPUT_DIR = prevDir;
+      if (prevPersist === undefined) delete process.env.SESSION_PERSIST;
+      else process.env.SESSION_PERSIST = prevPersist;
+      await fs.rm(tempDir, { recursive: true, force: true });
+    }
+  });
 });
