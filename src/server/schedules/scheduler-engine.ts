@@ -1,9 +1,12 @@
 import { Cron } from "croner";
+import { readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { z } from "zod";
 
 import { logger } from "../utils/logger";
 import { cleanupOldJobs } from "../import/progress-store";
 import { acquireLock, releaseLock } from "./lock";
-import { getSchedule, listSchedules } from "./storage";
+import { getSchedule, getSchedulesDir, listSchedules } from "./storage";
 import type { Schedule } from "./types";
 
 const jobs = new Map<string, Cron>();
@@ -13,6 +16,29 @@ const inflightTicks = new Set<Promise<void>>();
 
 /** Tope por defecto del drain al apagar (ver A18). */
 const SHUTDOWN_DRAIN_MS = 30_000;
+
+/** Archivo donde la instancia dueña del engine publica su estado (ver /api/health). */
+const ENGINE_STATE_FILENAME = "engine-state.json";
+
+/** Intervalo del watcher: escanea el dir de schedules buscando cambios (fingerprint). */
+const WATCH_INTERVAL_MS = 5_000;
+
+/** Heartbeat: la instancia dueña reescribe engine-state.json cada este intervalo. */
+const STATE_HEARTBEAT_MS = 30_000;
+
+/** Ventana de validez de engine-state.json (dentro de ella, el owner se supone vivo). */
+const STATE_FRESH_MS = 90_000;
+
+/** Schema del estado publicado por la instancia dueña. */
+const engineStateSchema = z.object({
+  registered: z.number(),
+  ids: z.array(z.string()),
+  updatedAt: z.number(),
+});
+
+let watchTimer: ReturnType<typeof setInterval> | null = null;
+let lastFingerprint = "";
+let lastStateWriteMs = 0;
 
 function computeNextRun(schedule: Schedule): string | undefined {
   try {
@@ -145,12 +171,138 @@ export function isRegistered(id: string): boolean {
   return jobs.has(id);
 }
 
+// ---------------------------------------------------------------------------
+// Coordinación multi-instancia (Next 16): las route handlers y la
+// instrumentation NO comparten el módulo (dos Maps `jobs` separados en el
+// mismo proceso — verificado en logs de producción 2026-12-29: /api/health
+// reportaba 0 crons activos teniendo la instancia dueña 1). El estado
+// compartido es el DISCO:
+//
+// - La instancia dueña (la que ejecutó {@link bootstrap}) publica su estado en
+//   `<schedules-dir>/engine-state.json` (heartbeat cada STATE_HEARTBEAT_MS) y
+//   {@link getSchedulerStatus} lo consume como fallback → /api/health deja de
+//   mentir y el aviso de "programador no sincronizado" desaparece.
+// - El mismo owner vigila una fingerprint del dir de schedules (nombres+mtimes,
+//   excluyendo locks/tmp/state): creaciones, ediciones y borrados hechos desde
+//   la UI (route handlers, que escriben a disco) se propagan al engine en
+//   WATCH_INTERVAL_MS sin reiniciar el servidor. Sin esto, un schedule BORRADO
+//   seguiría disparando su cron huérfano hasta el próximo reinicio.
+// - Los disparos duplicados (owner + route con crons propios) ya están
+//   acotados por el lock en disco de ./lock (mkdir atómico + token + heartbeat).
+// ---------------------------------------------------------------------------
+
+/** Escribe (atómico) el estado del engine para las demás instancias. */
+function writeEngineState(): void {
+  try {
+    const state = { registered: jobs.size, ids: Array.from(jobs.keys()), updatedAt: Date.now() };
+    const file = path.join(getSchedulesDir(), ENGINE_STATE_FILENAME);
+    const tmp = `${file}.tmp`;
+    writeFileSync(tmp, JSON.stringify(state), "utf-8");
+    renameSync(tmp, file);
+    lastStateWriteMs = Date.now();
+  } catch (err) {
+    logger.warn({ err: err instanceof Error ? err.message : String(err) }, "Engine state write failed");
+  }
+}
+
+/**
+ * Lee el estado publicado por la instancia dueña. Solo es válido si el
+ * archivo es reciente (mtime < STATE_FRESH_MS): un archivo viejo significa
+ * owner muerto o scheduler deshabilitado, y reportarlo mentiría.
+ */
+function readEngineState(): { registered: number; ids: string[]; updatedAt: number } | null {
+  try {
+    const file = path.join(getSchedulesDir(), ENGINE_STATE_FILENAME);
+    const st = statSync(file);
+    if (Date.now() - st.mtimeMs > STATE_FRESH_MS) return null;
+    const parsed = engineStateSchema.safeParse(JSON.parse(readFileSync(file, "utf-8")));
+    return parsed.success ? parsed.data : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Huella del contenido del dir de schedules: `<nombre>:<mtime>` de cada
+ * archivo, excluyendo locks (dirs), temporales y el propio engine-state.
+ * Detecta creaciones, ediciones y borrados de schedules.
+ */
+function scheduleFingerprint(): string {
+  let entries: string[];
+  try {
+    entries = readdirSync(getSchedulesDir());
+  } catch {
+    return "";
+  }
+  const parts: string[] = [];
+  for (const name of entries.sort()) {
+    if (name === ENGINE_STATE_FILENAME || name === `${ENGINE_STATE_FILENAME}.tmp`) continue;
+    if (name.endsWith(".lock") || name.endsWith(".tmp")) continue;
+    try {
+      const st = statSync(path.join(getSchedulesDir(), name));
+      if (st.isFile()) parts.push(`${name}:${st.mtimeMs}`);
+    } catch {
+      // El archivo desapareció entre readdir y stat: se ignora (la huella
+      // siguiente lo reflejará).
+    }
+  }
+  return parts.join("|");
+}
+
+/**
+ * Compara la fingerprint actual con la última vista; si cambió, recarga el
+ * engine desde disco. Lo llama el watcher del owner (y los tests vía hook).
+ *
+ * @returns `true` si el disco cambió y se recargó el engine.
+ */
+function syncEngineWithDisk(): boolean {
+  const fingerprint = scheduleFingerprint();
+  if (fingerprint === lastFingerprint) return false;
+  lastFingerprint = fingerprint;
+  logger.info("Schedules changed on disk; reloading engine");
+  reloadAll();
+  return true;
+}
+
+/** Arranca el watcher del owner (idempotente; timer unref'd). */
+function startEngineWatcher(): void {
+  if (watchTimer !== null) return;
+  lastFingerprint = scheduleFingerprint();
+  watchTimer = setInterval(() => {
+    try {
+      if (syncEngineWithDisk()) return; // reloadAll ya escribió el estado
+      if (Date.now() - lastStateWriteMs >= STATE_HEARTBEAT_MS) writeEngineState();
+    } catch (err) {
+      logger.warn({ err: err instanceof Error ? err.message : String(err) }, "Engine watcher error");
+    }
+  }, WATCH_INTERVAL_MS);
+  watchTimer.unref?.();
+  logger.info({ intervalMs: WATCH_INTERVAL_MS }, "Engine watcher started");
+}
+
+/** Detiene el watcher del owner (shutdown). */
+function stopEngineWatcher(): void {
+  if (watchTimer !== null) {
+    clearInterval(watchTimer);
+    watchTimer = null;
+  }
+  lastFingerprint = "";
+}
+
+/**
+ * Hook de test (convención `_`): ejecuta un ciclo del watcher sin timers.
+ */
+export function _syncEngineWithDisk(): boolean {
+  return syncEngineWithDisk();
+}
+
 /**
  * Detiene todos los jobs activos y vuelve a cargar todos los schedules
  * habilitados desde el storage.
  *
  * Es útil después de cambios manuales en la base de datos de schedules
- * para sincronizar el estado del motor.
+ * para sincronizar el estado del motor. Publica el resultado en
+ * engine-state.json para las demás instancias (ver coordinación multi-instancia).
  *
  * @returns Un objeto con el total de schedules encontrados y cuántos se registraron exitosamente.
  */
@@ -167,16 +319,20 @@ export function reloadAll(): { total: number; registered: number } {
     if (register(schedule)) registered += 1;
   }
   logger.info({ total: all.length, registered }, "All schedules reloaded");
+  writeEngineState();
   return { total: all.length, registered };
 }
 
 /**
  * Punto de entrada para inicializar el motor de schedules al arrancar el servidor.
  *
- * Simplemente ejecuta {@link reloadAll} para cargar todos los schedules habilitados.
+ * Ejecuta {@link reloadAll} para cargar todos los schedules habilitados y
+ * arranca el watcher del directorio (propagación de cambios desde las route
+ * handlers sin reiniciar el servidor).
  */
 export function bootstrap(): void {
   reloadAll();
+  startEngineWatcher();
 }
 
 /**
@@ -213,11 +369,21 @@ export function refreshAfterPatch(id: string): void {
 /**
  * Estado del scheduler para /api/health (ver A18).
  *
+ * Multi-instancia (Next 16): esta instancia puede no ser la dueña de los
+ * crons (instrumentation vs route handlers no comparten el Map `jobs`). Se
+ * toma el MÁXIMO entre la vista local y el estado publicado por la instancia
+ * dueña en engine-state.json (solo si es reciente). El `total` siempre sale
+ * del disco (listSchedules), que es la misma fuente que usa la UI.
+ *
  * @returns `{ registered, total }`: cuántos schedules tienen cron activo y
  *   el total de schedules persistidos (incluidos los deshabilitados).
  */
 export function getSchedulerStatus(): { registered: number; total: number } {
-  return { registered: jobs.size, total: listSchedules().length };
+  const state = readEngineState();
+  return {
+    registered: Math.max(jobs.size, state?.registered ?? 0),
+    total: listSchedules().length,
+  };
 }
 
 /**
@@ -232,6 +398,7 @@ export function getSchedulerStatus(): { registered: number; total: number } {
  * @param drainTimeoutMs - Tope del drain en milisegundos.
  */
 export async function shutdown(drainTimeoutMs: number = SHUTDOWN_DRAIN_MS): Promise<void> {
+  stopEngineWatcher();
   jobs.forEach((cron, id) => {
     cron.stop();
     logger.info({ id }, "Schedule stopped (shutdown)");
