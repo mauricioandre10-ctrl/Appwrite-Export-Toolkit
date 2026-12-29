@@ -341,14 +341,20 @@ function emitProgressFromJob(
  * Emite un evento "complete" con la URL de redirección apropiada según el tipo
  * de job. La construcción del redirectUrl difiere entre import y export:
  *
- * - **Import**: redirige a `/?imported={backupId}&importStatus={status}&tab=import`,
- *   incluyendo el estado de la importación (complete/partial/failed) y la pestaña
- *   de importación.
- * - **Export**: redirige a `/?exported={backupId}` de forma más simple.
+ * - **Import**: redirige a
+ *   `/?imported={backupId}&importStatus={status}&jobId={jobId}&tab=import`,
+ *   incluyendo el estado de la importación (complete/partial/failed), el job
+ *   (para que el dashboard pueda leer `validationErrors` y `warnings` vía
+ *   getJob) y la pestaña de importación.
+ * - **Export**: redirige a `/?exported={backupId}&exportStatus={status}`,
+ *   incluyendo el estado global del export (complete/partial/failed) para que
+ *   la alerta del dashboard distinga un export parcial o fallido (los backups
+ *   fallidos se conservan como evidencia y deben ser identificables).
  *
  * Si el resultado no contiene backupId, se usa una cadena vacía como fallback.
- * Para imports, el status del resultado se extrae de `result.status` con un
- * valor por defecto de "complete" si no está presente.
+ * El status de cada resultado se extrae con narrowing defensivo
+ * ({@link readExportStatus} para export, campo directo para import) con un
+ * valor por defecto de "complete" si no está presente (results legacy).
  *
  * @param jobId - Identificador del job completado.
  * @param job - Objeto JobProgress con el resultado de la operación en `job.result`.
@@ -364,16 +370,18 @@ function emitCompleteFromResult(jobId: string, job: JobProgress, emit: Emitter):
     emit("complete", {
       jobId,
       status: "completed",
-      redirectUrl: `/?imported=${encodeURIComponent(path)}&importStatus=${importStatus}&tab=import`,
+      redirectUrl: `/?imported=${encodeURIComponent(path)}&importStatus=${importStatus}&jobId=${encodeURIComponent(jobId)}&tab=import`,
     });
     return;
   }
-  // Export
+  // Export: el estado global viaja en la URL para que la alerta del dashboard
+  // distinga completo/parcial/fallido (los fallidos se conservan como evidencia).
+  const exportStatus = readExportStatus(result) ?? "complete";
   const id = backupId ?? "";
   emit("complete", {
     jobId,
     status: "completed",
-    redirectUrl: `/?exported=${encodeURIComponent(id)}`,
+    redirectUrl: `/?exported=${encodeURIComponent(id)}&exportStatus=${exportStatus}`,
   });
 }
 

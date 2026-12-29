@@ -17,6 +17,8 @@ import { BackupWarnings } from "@/components/backup-warnings";
 import { PasswordInput } from "./password-input";
 import { CsrfTokenInput } from "./csrf-token";
 import { BatchDeleteBar } from "./batch-delete-bar";
+import { ModalShell } from "./modal-shell";
+import { getJob } from "@/server/import/progress-store";
 import { sessionCookieName, getLoginConfig, safeEqual, isValidSessionToken } from "@/server/auth/session";
 import { createSession, destroySession } from "@/server/auth/session-store";
 import { validateCsrfToken, getCsrfToken } from "@/server/auth/csrf";
@@ -48,9 +50,13 @@ type PageProps = {
     loggedOut?: string;
     exported?: string;
     exportModule?: string;
+    /** Estado global del export ("complete" | "partial" | "failed") enviado por el job-streamer. */
+    exportStatus?: string;
     imported?: string;
     importModule?: string;
     importStatus?: string;
+    /** ID del job de importación; permite leer el resultado real (validationErrors, warnings). */
+    jobId?: string;
     validated?: string;
     validationErrors?: string;
     validationWarnings?: string;
@@ -103,7 +109,7 @@ export default async function Home({ searchParams }: PageProps) {
             <LoginPanel
               action={loginAction}
               configReady={loginConfig.ready}
-              hasError={params?.error === "invalid"}
+              error={params?.error}
               loggedOut={params?.loggedOut === "1"}
               csrfToken={csrfToken}
             />
@@ -264,7 +270,7 @@ function ExportSection({
             <p className="mt-3 max-w-lg text-sm leading-6 text-slate-300 sm:text-base">
               Lanza backups por modulo, valida integridad y revisa estado por recurso sin salir del panel.
             </p>
-            <StatusPill status={Object.values(latest?.moduleStatus ?? {}).some(s => s !== "complete") ? "partial" : "complete"} />
+            <StatusPill status={deriveOverallStatus(latest?.moduleStatus)} />
           </div>
 
           <div className="mt-8 grid gap-3 sm:grid-cols-3">
@@ -275,8 +281,8 @@ function ExportSection({
 
           <div className="mt-3 grid gap-3 sm:grid-cols-3">
             <DashboardMetric label="Checksums" value={String(totalChecksums)} tone="amber" />
-            <DashboardMetric label="Databases" value={latest?.moduleStatus.databases ?? "sin datos"} tone="slate" />
-            <DashboardMetric label="Storage" value={latest?.moduleStatus.storage ?? "sin datos"} tone="slate" />
+            <DashboardMetric label="Databases" value={formatCount(latest?.counts.databases)} tone="slate" />
+            <DashboardMetric label="Buckets" value={formatCount(latest?.counts.buckets)} tone="slate" />
           </div>
         </div>
 
@@ -316,7 +322,7 @@ function ImportSection({
               Selecciona un backup y los modulos a restaurar. Los IDs se remapean automaticamente.
             </p>
             <div className="mt-4 inline-block rounded-full bg-sky-300/20 px-4 py-2 text-sm font-bold text-sky-200">
-              Restore order: auth → messaging → databases → storage → functions
+              Restore order: auth → databases → storage
             </div>
           </div>
 
@@ -337,10 +343,121 @@ function ImportSection({
   );
 }
 
-/** Muestra el resultado de un import con tono segun el estado (success, partial, failed). */
-function ImportResultAlert({ params }: { params: Awaited<PageProps["searchParams"]> }) {
-  const status = params?.importStatus ?? "complete";
+/** Resultado de import normalizado para pintar la alerta del dashboard. */
+type ImportResultView = {
+  status: "complete" | "partial" | "failed";
+  /** Errores de validación: la importación aborta con status "failed" sin lanzar. */
+  validationErrors: string[];
+  /** Errores reportados por los módulos procesados. */
+  moduleErrors: string[];
+  warnings: string[];
+};
+
+/** Filtra un unknown a un arreglo de strings (descarta entradas que no lo son). */
+function readStringArray(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
+}
+
+/**
+ * Normaliza `job.result` (unknown, viene del progress-store) a la forma que
+ * necesita la alerta. Narrowing defensivo: los warnings viven en
+ * `result.modules[].warnings` (ver ImportModuleResult) y la ruta de las
+ * contraseñas temporales viaja dentro de uno de ellos.
+ */
+function readImportResult(result: unknown): ImportResultView | undefined {
+  if (typeof result !== "object" || result === null) {
+    return undefined;
+  }
+
+  const record = result as { status?: unknown; validationErrors?: unknown; warnings?: unknown; modules?: unknown };
+
+  const status =
+    record.status === "failed" || record.status === "partial" || record.status === "complete"
+      ? record.status
+      : "complete";
+
+  const validationErrors = readStringArray(record.validationErrors);
+  const warnings = readStringArray(record.warnings);
+  const moduleErrors: string[] = [];
+
+  if (Array.isArray(record.modules)) {
+    for (const mod of record.modules) {
+      if (typeof mod !== "object" || mod === null) {
+        continue;
+      }
+      const moduleRecord = mod as { errors?: unknown; warnings?: unknown };
+      moduleErrors.push(...readStringArray(moduleRecord.errors));
+      warnings.push(...readStringArray(moduleRecord.warnings));
+    }
+  }
+
+  return { status, validationErrors, moduleErrors, warnings };
+}
+
+/**
+ * Extrae la ruta del archivo de contraseñas temporales de un warning
+ * (`<BACKUP_OUTPUT_DIR>/.temp-passwords/<jobId>.json`). Solo devuelve la RUTA:
+ * los secretos nunca deben renderizarse en el panel.
+ */
+const TEMP_PASSWORDS_PATH_PATTERN = /\/[^\n]*\.temp-passwords\/[A-Za-z0-9._-]+\.json/;
+
+function extractTempPasswordsPath(warning: string): string | null {
+  const match = TEMP_PASSWORDS_PATH_PATTERN.exec(warning);
+  return match?.[0] ?? null;
+}
+
+/** Lista con bullets (errores u observaciones) para la alerta de resultado de import. */
+function BulletList({ title, items }: { title: string; items: string[] }) {
+  return (
+    <div className="mt-3">
+      <p className="text-sm font-bold">{title}</p>
+      <ul className="mt-2 list-disc space-y-1 pl-5 text-sm">
+        {items.map((item, index) => (
+          <li key={index} className="break-all">
+            {item}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+/**
+ * Muestra el resultado de un import con tono segun el estado (success,
+ * partial, failed). Con `jobId` en la URL lee el job real (vía `getJob`) para
+ * pintar detalles: `validationErrors` cuando la validación abortó la
+ * restauración, errores de módulos y warnings — destacando el aviso de
+ * contraseñas temporales con la ruta del archivo (NUNCA los secretos).
+ * Sin jobId o con job ilegible, cae al estado genérico de `importStatus`.
+ */
+async function ImportResultAlert({ params }: { params: Awaited<PageProps["searchParams"]> }) {
+  const importedId = params?.imported ?? "";
+  const jobId = params?.jobId;
+  const job = jobId !== undefined ? await getJob(jobId) : undefined;
+  const view = readImportResult(job?.result);
+
+  const status: "complete" | "partial" | "failed" =
+    view?.status ??
+    (job?.status === "failed"
+      ? "failed"
+      : params?.importStatus === "partial" || params?.importStatus === "failed"
+        ? params.importStatus
+        : "complete");
+
   const tone = status === "failed" ? "error" : status === "partial" ? "warning" : "success";
+  const title = status === "failed" ? "Import fallido" : status === "partial" ? "Import parcial" : "Import completado";
+  const baseMessage =
+    status === "failed"
+      ? `La importación del backup ${importedId} falló.`
+      : status === "partial"
+        ? `El backup ${importedId} se importó con incidencias.`
+        : `Backup ${importedId} importado correctamente.`;
+
+  const validationErrors = view?.validationErrors ?? [];
+  const moduleErrors = view?.moduleErrors ?? [];
+  const warnings = view?.warnings ?? [];
+  const tempPasswordsWarnings = warnings.filter((warning) => warning.includes(".temp-passwords"));
+  const otherWarnings = warnings.filter((warning) => !warning.includes(".temp-passwords"));
 
   return (
     <div className={`mb-6 rounded-[1.5rem] border p-4 ${
@@ -348,10 +465,48 @@ function ImportResultAlert({ params }: { params: Awaited<PageProps["searchParams
       tone === "warning" ? "border-amber-300/20 bg-amber-300/10 text-amber-100" :
       "border-red-300/20 bg-red-300/10 text-red-100"
     }`}>
-      <p className="font-bold">Import {status}</p>
-      <p className="mt-1 text-sm opacity-85">
-        Backup {params?.imported} importado al modulo {params?.importModule ?? "all"}.
-      </p>
+      <p className="font-bold">{title}</p>
+      <p className="mt-1 text-sm opacity-85">{baseMessage}</p>
+
+      {validationErrors.length > 0 ? (
+        <BulletList title="La validación del backup abortó la importación:" items={validationErrors} />
+      ) : null}
+
+      {moduleErrors.length > 0 ? (
+        <BulletList title="Errores de los módulos:" items={moduleErrors} />
+      ) : null}
+
+      {status === "failed" && validationErrors.length === 0 && moduleErrors.length === 0 && job?.error !== undefined ? (
+        <p className="mt-3 text-sm break-all">{job.error}</p>
+      ) : null}
+
+      {tempPasswordsWarnings.map((warning, index) => {
+        const tempPath = extractTempPasswordsPath(warning);
+        return (
+          <div key={`temp-passwords-${index}`} className="mt-4 rounded-2xl border border-amber-300/40 bg-amber-300/15 p-4 text-amber-100">
+            <p className="text-sm font-bold">Contraseñas temporales generadas</p>
+            <p className="mt-1 text-sm leading-6">
+              {tempPath !== null ? (
+                <>
+                  Recoge las contraseñas temporales de{" "}
+                  <code className="break-all rounded bg-black/30 px-1.5 py-0.5 font-mono text-xs">{tempPath}</code>,
+                  repártelas de forma segura y BORRA el archivo cuando termines.
+                </>
+              ) : (
+                <>
+                  Se generaron contraseñas temporales durante la importación. Localiza el archivo
+                  .temp-passwords indicado en el servidor, repártelas de forma segura y BÓRRALO
+                  cuando termines.
+                </>
+              )}
+            </p>
+          </div>
+        );
+      })}
+
+      {otherWarnings.length > 0 ? (
+        <BulletList title="Observaciones:" items={otherWarnings} />
+      ) : null}
     </div>
   );
 }
@@ -369,11 +524,22 @@ function AlertPanel({
   }
 
   if (params?.exported !== undefined) {
+    const exportStatus: OverallExportStatus =
+      params.exportStatus === "failed" ? "failed" : params.exportStatus === "partial" ? "partial" : "complete";
+    const title =
+      exportStatus === "complete" ? "Export completado" : exportStatus === "partial" ? "Export parcial" : "Export fallido";
+    const message =
+      exportStatus === "complete"
+        ? `Backup ${params.exported} generado desde modulo ${params.exportModule ?? "all"}.`
+        : exportStatus === "partial"
+          ? `El backup ${params.exported} se generó parcialmente: al menos un módulo quedó incompleto. Revisa el historial antes de usarlo.`
+          : `El backup ${params.exported} se generó con módulos fallidos. Se conservó como evidencia: revisa el historial y elimínalo si no necesitas sus datos.`;
+
     return (
       <PanelAlert
-        tone="success"
-        title="Export completado"
-        message={`Backup ${params.exported} generado desde modulo ${params.exportModule ?? "all"}.`}
+        tone={exportStatus === "complete" ? "success" : exportStatus === "partial" ? "warning" : "error"}
+        title={title}
+        message={message}
       />
     );
   }
@@ -429,7 +595,7 @@ function LatestBackupCard({ backup, csrfToken }: { backup: BackupSummary | undef
           <div key={moduleName} className="rounded-2xl border border-white/10 bg-slate-950/60 p-4">
             <div className="flex items-center justify-between">
               <p className="text-xs tracking-[0.2em] text-slate-500 uppercase">{moduleName}</p>
-              <span className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${status === "complete" ? "bg-emerald-300/20 text-emerald-200" : status === "partial" ? "bg-amber-300/20 text-amber-200" : "bg-white/10 text-slate-400"}`}>
+              <span className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${status === "complete" ? "bg-emerald-300/20 text-emerald-200" : status === "partial" ? "bg-amber-300/20 text-amber-200" : status === "failed" ? "bg-red-400/20 text-red-300" : "bg-white/10 text-slate-400"}`}>
                 {status === "complete" ? "100%" : status === "partial" ? "65%" : "0%"}
               </span>
             </div>
@@ -496,8 +662,13 @@ function BackupHistory({ backups, csrfToken }: { backups: BackupSummary[]; csrfT
       ) : null}
 
       <div id="backup-history-list" className="mt-6 max-h-[34rem] space-y-3 overflow-auto pr-1">
-        {backups.map((backup) => (
-          <div key={backup.backupId} className="rounded-2xl border border-white/10 bg-white/[0.04] p-4">
+        {backups.map((backup) => {
+          const overallStatus = deriveOverallStatus(backup.moduleStatus);
+          return (
+          <div
+            key={backup.backupId}
+            className={`rounded-2xl border p-4 ${overallStatus === "failed" ? "border-red-300/30 bg-red-400/[0.06]" : "border-white/10 bg-white/[0.04]"}`}
+          >
             <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
               <div className="flex min-w-0 items-start gap-3">
                 <input
@@ -509,7 +680,10 @@ function BackupHistory({ backups, csrfToken }: { backups: BackupSummary[]; csrfT
                   className="mt-1 size-4 shrink-0 accent-emerald-300"
                 />
                 <div className="min-w-0">
-                  <p className="break-all font-mono text-xs text-slate-300">{backup.backupId}</p>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <p className="break-all font-mono text-xs text-slate-300">{backup.backupId}</p>
+                    <BackupStatusBadge status={overallStatus} />
+                  </div>
                   <p className="mt-1 text-xs text-slate-500">{formatDate(backup.exportedAt)}</p>
                 </div>
               </div>
@@ -553,33 +727,52 @@ function BackupHistory({ backups, csrfToken }: { backups: BackupSummary[]; csrfT
               <BackupWarnings count={backup.warnings} messages={backup.warningMessages} backupId={backup.backupId} />
             </div>
           </div>
-        ))}
+          );
+        })}
       </div>
     </div>
   );
+}
+
+/** Mensaje amigable para el parametro `error` de la URL en el login. */
+function loginErrorMessage(error: string | undefined): string | null {
+  switch (error) {
+    case "invalid":
+      return "Usuario o password incorrectos.";
+    case "rate-limited":
+      return "Demasiadas solicitudes fallidas. Espera unos minutos antes de reintentar.";
+    case "expired":
+      return "Tu sesión expiró. Vuelve a iniciar sesión.";
+    case "csrf_invalid":
+      return "El token de seguridad expiró o no es válido. Vuelve a iniciar sesión.";
+    default:
+      return null;
+  }
 }
 
 /** Panel de login con campos de usuario/password y mensajes de estado. */
 function LoginPanel({
   action,
   configReady,
-  hasError,
+  error,
   loggedOut,
   csrfToken,
 }: {
   action: (formData: FormData) => Promise<void>;
   configReady: boolean;
-  hasError: boolean;
+  error?: string | undefined;
   loggedOut: boolean;
   csrfToken?: string | null | undefined;
 }) {
+  const errorMessage = loginErrorMessage(error);
+
   return (
     <div>
       <p className="text-sm font-semibold tracking-[0.24em] text-emerald-200 uppercase">Acceso privado</p>
       <h2 className="mt-3 text-3xl font-black text-white">Iniciar sesion</h2>
 
       {!configReady ? <InlineNotice tone="warning" message="Configura APP_LOGIN_USER y APP_LOGIN_PASSWORD." /> : null}
-      {hasError ? <InlineNotice tone="error" message="Usuario o password incorrectos." /> : null}
+      {errorMessage !== null ? <InlineNotice tone="error" message={errorMessage} /> : null}
       {loggedOut ? <InlineNotice tone="success" message="Sesion cerrada correctamente." /> : null}
 
       <form action={action} className="mt-7 space-y-5">
@@ -604,16 +797,9 @@ function LoginPanel({
   );
 }
 
-/** Chip pequeno con texto clickeable para mostrar metricas compactas. */
-function MiniChip({ label, onClick }: { label: string; onClick?: () => void }) {
-  return (
-    <span 
-      className="rounded-full bg-white/10 px-3 py-1 text-xs text-slate-300 cursor-pointer hover:bg-white/20"
-      onClick={onClick}
-    >
-      {label}
-    </span>
-  );
+/** Chip pequeno de metrica compacta (estatica: sin affordance clicable). */
+function MiniChip({ label }: { label: string }) {
+  return <span className="rounded-full bg-white/10 px-3 py-1 text-xs text-slate-300">{label}</span>;
 }
 
 /** Barra de progreso simple con color dinamico segun el porcentaje. */
@@ -816,18 +1002,65 @@ function DashboardMetric({ label, value, tone }: { label: string; value: string;
   );
 }
 
-/** Pill indicador de estado del export (completo o parcial). */
-function StatusPill({ status }: { status: "complete" | "partial" }) {
+/** Estado global de un export derivado del estado de sus módulos. */
+type OverallExportStatus = "complete" | "partial" | "failed";
+
+/**
+ * Deriva el estado global de un backup a partir de `moduleStatus` (ver
+ * {@link BackupSummary}): cualquier módulo `failed` ⇒ "failed"; si no,
+ * cualquier `partial` ⇒ "partial"; si no ⇒ "complete". Mantiene los
+ * backups fallidos identificables (se conservan como evidencia).
+ */
+function deriveOverallStatus(moduleStatus: Record<string, string> | undefined): OverallExportStatus {
+  const statuses = Object.values(moduleStatus ?? {});
+  if (statuses.some((status) => status === "failed")) {
+    return "failed";
+  }
+  if (statuses.some((status) => status === "partial")) {
+    return "partial";
+  }
+  return "complete";
+}
+
+/** Pill indicador de estado del export (completo, parcial o fallido). */
+function StatusPill({ status }: { status: OverallExportStatus }) {
+  const className =
+    status === "complete"
+      ? "bg-emerald-300 text-slate-950"
+      : status === "partial"
+        ? "bg-amber-300 text-slate-950"
+        : "bg-red-400 text-white";
+  const label =
+    status === "complete" ? "Export completo" : status === "partial" ? "Export parcial" : "Export fallido";
+
+  return <div className={`rounded-full px-4 py-2 text-sm font-bold ${className}`}>{label}</div>;
+}
+
+/** Badge compacto del estado global de un backup en el historial. */
+function BackupStatusBadge({ status }: { status: OverallExportStatus }) {
+  const className =
+    status === "complete"
+      ? "bg-emerald-300/15 text-emerald-200"
+      : status === "partial"
+        ? "bg-amber-300/15 text-amber-200"
+        : "bg-red-400/20 text-red-200";
+  const label = status === "complete" ? "Completo" : status === "partial" ? "Parcial" : "Fallido";
+
   return (
-    <div className={`rounded-full px-4 py-2 text-sm font-bold ${status === "complete" ? "bg-emerald-300 text-slate-950" : "bg-amber-300 text-slate-950"}`}>
-      {status === "complete" ? "Export completo" : "Export parcial"}
-    </div>
+    <span className={`shrink-0 rounded-full px-2.5 py-1 text-[10px] font-bold uppercase tracking-wide ${className}`}>
+      {label}
+    </span>
   );
 }
 
-/** Alerta de panel con titulo y mensaje, en tono success o error. */
-function PanelAlert({ tone, title, message }: { tone: "success" | "error"; title: string; message: string }) {
-  const toneClass = tone === "success" ? "border-emerald-300/20 bg-emerald-300/10 text-emerald-100" : "border-red-300/20 bg-red-300/10 text-red-100";
+/** Alerta de panel con titulo y mensaje, en tono success, warning o error. */
+function PanelAlert({ tone, title, message }: { tone: "success" | "warning" | "error"; title: string; message: string }) {
+  const toneClass =
+    tone === "success"
+      ? "border-emerald-300/20 bg-emerald-300/10 text-emerald-100"
+      : tone === "warning"
+        ? "border-amber-300/20 bg-amber-300/10 text-amber-100"
+        : "border-red-300/20 bg-red-300/10 text-red-100";
 
   return (
     <div className={`mb-6 rounded-[1.5rem] border p-4 ${toneClass}`}>
@@ -859,69 +1092,70 @@ async function DeleteConfirmModal({ backupId, csrfToken }: { backupId: string; c
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm">
-      <div className="mx-4 w-full max-w-lg rounded-[2rem] border border-red-300/30 bg-slate-950 p-8 shadow-2xl shadow-red-900/30">
-        <div className="flex items-center gap-3">
-          <div className="grid size-10 place-items-center rounded-full bg-red-400/20">
-            <TrashIcon />
-          </div>
-          <div>
-            <p className="text-sm font-semibold tracking-[0.24em] text-red-200 uppercase">Eliminar backup</p>
-            <p className="text-xs text-slate-400">Esta accion no se puede deshacer</p>
-          </div>
+    <ModalShell titleId="delete-confirm-title">
+      <div className="flex items-center gap-3">
+        <div className="grid size-10 place-items-center rounded-full bg-red-400/20">
+          <TrashIcon />
         </div>
-
-        <div className="mt-6 space-y-3 rounded-2xl border border-white/10 bg-white/[0.04] p-5">
-          <div className="flex justify-between text-sm">
-            <span className="text-slate-400">Backup</span>
-            <span className="font-mono text-white">{info.backupId}</span>
-          </div>
-          <div className="flex justify-between text-sm">
-            <span className="text-slate-400">Fecha</span>
-            <span className="text-white">{new Date(info.exportedAt).toLocaleString("es-ES")}</span>
-          </div>
-          <div className="flex justify-between text-sm">
-            <span className="text-slate-400">Proyecto</span>
-            <span className="font-mono text-white">{info.projectId}</span>
-          </div>
-          <div className="flex justify-between text-sm">
-            <span className="text-slate-400">Modulos</span>
-            <span className="text-white">{info.modules.join(", ")}</span>
-          </div>
-          <div className="flex justify-between text-sm">
-            <span className="text-slate-400">Archivos</span>
-            <span className="text-white">{info.fileCount}</span>
-          </div>
-          <div className="flex justify-between text-sm">
-            <span className="text-slate-400">Tamano</span>
-            <span className="font-bold text-red-200">{formatBytes(info.totalSizeBytes)}</span>
-          </div>
-        </div>
-
-        <p className="mt-4 text-sm text-red-300/80">
-          Se eliminaran permanentemente <strong>{info.fileCount} archivos</strong> ({formatBytes(info.totalSizeBytes)}).
-        </p>
-
-        <div className="mt-6 flex flex-col gap-3 sm:flex-row">
-          <Link
-            href="/"
-            className="flex-1 rounded-2xl border border-white/10 bg-white/5 px-5 py-3 text-center text-sm font-bold text-white transition hover:bg-white/10"
-          >
-            Cancelar
-          </Link>
-          <form action={deleteAction} className="flex-1">
-            <CsrfTokenInput token={csrfToken} />
-            <input name="backupId" type="hidden" value={backupId} />
-            <button
-              type="submit"
-              className="flex h-12 w-full items-center justify-center gap-2 rounded-2xl border border-red-300/40 bg-red-400/20 px-5 font-bold text-red-200 transition hover:bg-red-400/30"
-            >
-              <TrashIcon /> Eliminar permanentemente
-            </button>
-          </form>
+        <div>
+          <h2 id="delete-confirm-title" className="text-sm font-semibold tracking-[0.24em] text-red-200 uppercase">
+            Eliminar backup
+          </h2>
+          <p className="text-xs text-slate-400">Esta accion no se puede deshacer</p>
         </div>
       </div>
-    </div>
+
+      <div className="mt-6 space-y-3 rounded-2xl border border-white/10 bg-white/[0.04] p-5">
+        <div className="flex justify-between text-sm">
+          <span className="text-slate-400">Backup</span>
+          <span className="font-mono text-white">{info.backupId}</span>
+        </div>
+        <div className="flex justify-between text-sm">
+          <span className="text-slate-400">Fecha</span>
+          <span className="text-white">{formatDate(info.exportedAt)}</span>
+        </div>
+        <div className="flex justify-between text-sm">
+          <span className="text-slate-400">Proyecto</span>
+          <span className="font-mono text-white">{info.projectId}</span>
+        </div>
+        <div className="flex justify-between text-sm">
+          <span className="text-slate-400">Modulos</span>
+          <span className="text-white">{info.modules.join(", ")}</span>
+        </div>
+        <div className="flex justify-between text-sm">
+          <span className="text-slate-400">Archivos</span>
+          <span className="text-white">{info.fileCount}</span>
+        </div>
+        <div className="flex justify-between text-sm">
+          <span className="text-slate-400">Tamano</span>
+          <span className="font-bold text-red-200">{formatBytes(info.totalSizeBytes)}</span>
+        </div>
+      </div>
+
+      <p className="mt-4 text-sm text-red-300/80">
+        Se eliminaran permanentemente <strong>{info.fileCount} archivos</strong> ({formatBytes(info.totalSizeBytes)}).
+      </p>
+
+      <div className="mt-6 flex flex-col gap-3 sm:flex-row">
+        <Link
+          href="/"
+          data-modal-initial-focus
+          className="flex-1 rounded-2xl border border-white/10 bg-white/5 px-5 py-3 text-center text-sm font-bold text-white transition hover:bg-white/10"
+        >
+          Cancelar
+        </Link>
+        <form action={deleteAction} className="flex-1">
+          <CsrfTokenInput token={csrfToken} />
+          <input name="backupId" type="hidden" value={backupId} />
+          <button
+            type="submit"
+            className="flex h-12 w-full items-center justify-center gap-2 rounded-2xl border border-red-300/40 bg-red-400/20 px-5 font-bold text-red-200 transition hover:bg-red-400/30"
+          >
+            <TrashIcon /> Eliminar permanentemente
+          </button>
+        </form>
+      </div>
+    </ModalShell>
   );
 }
 
@@ -943,58 +1177,72 @@ function BatchDeleteConfirmModal({ ids, csrfToken }: { ids: string[]; csrfToken?
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm">
-      <div className="mx-4 w-full max-w-lg rounded-[2rem] border border-red-300/30 bg-slate-950 p-8 shadow-2xl shadow-red-900/30">
-        <div className="flex items-center gap-3">
-          <div className="grid size-10 place-items-center rounded-full bg-red-400/20">
-            <TrashIcon />
-          </div>
-          <h2 className="text-xl font-black text-white">Eliminar {ids.length} backups</h2>
+    <ModalShell titleId="batch-delete-title">
+      <div className="flex items-center gap-3">
+        <div className="grid size-10 place-items-center rounded-full bg-red-400/20">
+          <TrashIcon />
         </div>
-
-        <p className="mt-4 text-sm text-red-300/80">
-          Se eliminaran permanentemente los siguientes backups. Esta accion no se puede deshacer.
-        </p>
-
-        <ul className="mt-4 max-h-44 space-y-1 overflow-auto rounded-2xl border border-white/10 bg-white/[0.04] p-3">
-          {ids.map((id) => (
-            <li key={id} className="break-all font-mono text-xs text-slate-300">
-              {id}
-            </li>
-          ))}
-        </ul>
-
-        <div className="mt-6 flex flex-col gap-3 sm:flex-row">
-          <Link
-            href="/"
-            className="flex-1 rounded-2xl border border-white/10 bg-white/5 px-5 py-3 text-center text-sm font-bold text-white transition hover:bg-white/10"
-          >
-            Cancelar
-          </Link>
-          <form action={deleteBatchAction} className="flex-1">
-            <CsrfTokenInput token={csrfToken} />
-            {ids.map((id) => (
-              <input key={id} name="backupIds" type="hidden" value={id} />
-            ))}
-            <button
-              type="submit"
-              className="flex h-12 w-full items-center justify-center gap-2 rounded-2xl border border-red-300/40 bg-red-400/20 px-5 font-bold text-red-200 transition hover:bg-red-400/30"
-            >
-              <TrashIcon /> Eliminar {ids.length} backups
-            </button>
-          </form>
-        </div>
+        <h2 id="batch-delete-title" className="text-xl font-black text-white">
+          Eliminar {ids.length} backups
+        </h2>
       </div>
-    </div>
+
+      <p className="mt-4 text-sm text-red-300/80">
+        Se eliminaran permanentemente los siguientes backups. Esta accion no se puede deshacer.
+      </p>
+
+      <ul className="mt-4 max-h-44 space-y-1 overflow-auto rounded-2xl border border-white/10 bg-white/[0.04] p-3">
+        {ids.map((id) => (
+          <li key={id} className="break-all font-mono text-xs text-slate-300">
+            {id}
+          </li>
+        ))}
+      </ul>
+
+      <div className="mt-6 flex flex-col gap-3 sm:flex-row">
+        <Link
+          href="/"
+          data-modal-initial-focus
+          className="flex-1 rounded-2xl border border-white/10 bg-white/5 px-5 py-3 text-center text-sm font-bold text-white transition hover:bg-white/10"
+        >
+          Cancelar
+        </Link>
+        <form action={deleteBatchAction} className="flex-1">
+          <CsrfTokenInput token={csrfToken} />
+          {ids.map((id) => (
+            <input key={id} name="backupIds" type="hidden" value={id} />
+          ))}
+          <button
+            type="submit"
+            className="flex h-12 w-full items-center justify-center gap-2 rounded-2xl border border-red-300/40 bg-red-400/20 px-5 font-bold text-red-200 transition hover:bg-red-400/30"
+          >
+            <TrashIcon /> Eliminar {ids.length} backups
+          </button>
+        </form>
+      </div>
+    </ModalShell>
   );
 }
 
-/** Formatea una fecha ISO a formato local en espanol. */
+/** Formatea una fecha ISO a formato local en espanol; "—" si la fecha es invalida. */
 function formatDate(value: string): string {
-  return new Intl.DateTimeFormat("es", {
-    dateStyle: "medium",
-    timeStyle: "short",
-  }).format(new Date(value));
+  try {
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) {
+      return "—";
+    }
+    return new Intl.DateTimeFormat("es", {
+      dateStyle: "medium",
+      timeStyle: "short",
+    }).format(date);
+  } catch {
+    return "—";
+  }
+}
+
+/** Formatea un conteo opcional del summary; "sin datos" si el backup no lo incluye. */
+function formatCount(value: number | undefined): string {
+  return value === undefined ? "sin datos" : String(value);
 }
 
 /** Obtiene los datos del dashboard: lista de backups, directorio y errores de config. */
@@ -1178,13 +1426,17 @@ async function logoutAction(formData: FormData) {
   redirect("/?loggedOut=1");
 }
 
-/** Verifica que haya una sesion activa, redirige al login si no la hay. */
+/**
+ * Verifica que haya una sesion activa, redirige al login si no la hay.
+ * Con sesion expirada/revocada usa `error=expired` (mensaje amigable en el
+ * login) en vez de `error=invalid`, que sugeriria credenciales incorrectas.
+ */
 async function requireAuthenticated(): Promise<void> {
   const cookieStore = await cookies();
   const sessionCookie = cookieStore.get(sessionCookieName)?.value;
 
   if (!isValidSessionToken(sessionCookie)) {
-    redirect("/?error=invalid");
+    redirect("/?error=expired");
   }
 }
 

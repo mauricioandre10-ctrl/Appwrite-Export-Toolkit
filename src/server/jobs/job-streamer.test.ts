@@ -433,6 +433,104 @@ describe("job-streamer", () => {
     });
   });
 
+  describe("redirectUrl del evento complete (estado en la URL)", () => {
+    it("export: incluye exportStatus=complete cuando el summary lo declara", async () => {
+      const job = makeJob({
+        status: "completed",
+        percent: 100,
+        result: { backupId: "bkp_ok", status: "complete" },
+      });
+
+      const { streamJob } = await import("./job-streamer");
+      await streamJob(job.jobId, job, captureEmit());
+
+      const complete = payloads[0] as { redirectUrl: string };
+      expect(complete.redirectUrl).toContain("exported=bkp_ok");
+      expect(complete.redirectUrl).toContain("exportStatus=complete");
+    });
+
+    it("export: incluye exportStatus=partial para un export parcial", async () => {
+      const job = makeJob({
+        status: "completed",
+        percent: 100,
+        result: { backupId: "bkp_partial", status: "partial" },
+      });
+
+      const { streamJob } = await import("./job-streamer");
+      await streamJob(job.jobId, job, captureEmit());
+
+      const complete = payloads[0] as { redirectUrl: string };
+      expect(complete.redirectUrl).toContain("exported=bkp_partial");
+      expect(complete.redirectUrl).toContain("exportStatus=partial");
+    });
+
+    it("export: incluye exportStatus=failed cuando el job completed trae un summary fallido", async () => {
+      const job = makeJob({
+        status: "completed",
+        percent: 100,
+        result: { backupId: "bkp_failed", status: "failed" },
+      });
+
+      const { streamJob } = await import("./job-streamer");
+      await streamJob(job.jobId, job, captureEmit());
+
+      const complete = payloads[0] as { redirectUrl: string };
+      expect(complete.redirectUrl).toContain("exported=bkp_failed");
+      expect(complete.redirectUrl).toContain("exportStatus=failed");
+    });
+
+    it("export: exporta exportStatus=complete por defecto si el summary no trae status (legacy)", async () => {
+      const job = makeJob({
+        status: "completed",
+        percent: 100,
+        result: { backupId: "bkp_legacy" },
+      });
+
+      const { streamJob } = await import("./job-streamer");
+      await streamJob(job.jobId, job, captureEmit());
+
+      const complete = payloads[0] as { redirectUrl: string };
+      expect(complete.redirectUrl).toContain("exported=bkp_legacy");
+      expect(complete.redirectUrl).toContain("exportStatus=complete");
+    });
+
+    it("import: incluye jobId e importStatus en la redirectUrl", async () => {
+      const job = makeJob({
+        jobId: "import_1",
+        type: "import",
+        status: "completed",
+        percent: 100,
+        result: { backupId: "bkp_x", status: "complete" },
+      });
+
+      const { streamJob } = await import("./job-streamer");
+      await streamJob(job.jobId, job, captureEmit());
+
+      const complete = payloads[0] as { redirectUrl: string };
+      expect(complete.redirectUrl).toContain("imported=bkp_x");
+      expect(complete.redirectUrl).toContain("importStatus=complete");
+      expect(complete.redirectUrl).toContain("jobId=import_1");
+      expect(complete.redirectUrl).toContain("tab=import");
+    });
+
+    it("import: propaga importStatus=failed cuando la validación abortó la restauración", async () => {
+      const job = makeJob({
+        jobId: "import_2",
+        type: "import",
+        status: "completed",
+        percent: 100,
+        result: { backupId: "bkp_bad", status: "failed" },
+      });
+
+      const { streamJob } = await import("./job-streamer");
+      await streamJob(job.jobId, job, captureEmit());
+
+      const complete = payloads[0] as { redirectUrl: string };
+      expect(complete.redirectUrl).toContain("importStatus=failed");
+      expect(complete.redirectUrl).toContain("jobId=import_2");
+    });
+  });
+
   describe("startJobExecution (fire-and-forget)", () => {
     it("swallows execution errors after completing the job (no unhandled rejection)", async () => {
       const job = makeJob({ status: "pending" });
