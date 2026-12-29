@@ -9,7 +9,7 @@ import { createBackupId, resolveBackupRoot } from "../backup/paths";
 import type { ExportModule } from "../backup/paths";
 import { pruneRetainedBackups } from "../backups/retention";
 import { logger } from "../utils/logger";
-import { createInitialManifest } from "../manifest/manifest-service";
+import { createInitialManifest, finalizeManifest } from "../manifest/manifest-service";
 import type { BackupCounts, BackupModule } from "../types/backup";
 import { updateJob } from "../import/progress-store";
 import { exportAuth } from "./auth-exporter";
@@ -44,6 +44,12 @@ export type BackupExportSummary = {
   backupId: string;
   /** Ruta raíz donde se almacena el backup */
   backupRoot: string;
+  /**
+   * Estado global del export: `failed` si algún módulo falló, `partial` si algún
+   * módulo terminó parcial, `complete` si todos los módulos exportaron completamente.
+   * Los consumidores (CLI, job-streamer, schedule-runner) deben tratar `failed` como error.
+   */
+  status: "complete" | "partial" | "failed";
   /** Lista de módulos que fueron exportados */
   modules: BackupModule[];
   /** Conteos de elementos exportados por módulo */
@@ -53,6 +59,21 @@ export type BackupExportSummary = {
   /** Ruta al archivo manifest del backup */
   manifestPath: string;
 };
+
+/**
+ * Deriva el estado global del export a partir de los resultados por módulo:
+ * cualquier módulo `failed` ⇒ `failed`; si no, algún `partial` ⇒ `partial`; si no ⇒ `complete`.
+ * Exportado para poder testearlo de forma aislada.
+ */
+export function deriveExportStatus(results: readonly ModuleExportResult[]): BackupExportSummary["status"] {
+  if (results.some((result) => result.status === "failed")) {
+    return "failed";
+  }
+  if (results.some((result) => result.status === "partial")) {
+    return "partial";
+  }
+  return "complete";
+}
 
 const EXPORT_WEIGHTS: Record<string, number> = {
   auth: 20,
@@ -184,6 +205,8 @@ export async function exportBackup(input: {
   manifest.counts = mergeCounts(results.map((result) => result.counts));
   manifest.warnings = results.flatMap((result) => result.warnings);
   manifest.moduleStatus = Object.fromEntries(results.map((result) => [result.module, result.status]));
+  // restoreOrder refleja los módulos exportados realmente (no un orden hardcodeado).
+  manifest.restoreOrder = modules;
   await jobLogger.info("Export finalizing", { backupId, moduleStatus: manifest.moduleStatus });
 
   if (input.jobId !== undefined) {
@@ -193,10 +216,13 @@ export async function exportBackup(input: {
 
   manifest.checksums = await collectFileChecksums(backupRoot);
 
+  // finishedAt se sella justo antes de persistir el manifest: la retención ordena
+  // por finishedAt ?? exportedAt para no podar por error un export largo.
+  finalizeManifest(manifest);
   const manifestPath = await writer.writeJson("manifest.json", manifest);
 
   try {
-    await pruneRetainedBackups(input.config.BACKUP_OUTPUT_DIR, input.config.BACKUP_MAX_RETENTION);
+    await pruneRetainedBackups(input.config.BACKUP_OUTPUT_DIR, input.config.BACKUP_MAX_RETENTION, { keep: backupId });
   } catch (error) {
     const message = error instanceof Error ? error.message : "Unknown retention error";
     logger.warn({ error: message }, "Retention prune failed; export continues");
@@ -205,6 +231,7 @@ export async function exportBackup(input: {
   const summary: BackupExportSummary = {
     backupId,
     backupRoot,
+    status: deriveExportStatus(results),
     modules: manifest.modules,
     counts: manifest.counts,
     warnings: manifest.warnings,

@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 
 import { createBackupId } from "../backup/paths";
-import { deleteBackupBatch } from "./delete-catalog";
+import { deleteBackupBatch, getBackupDeletionInfo } from "./delete-catalog";
 
 function makeFakeBackup(outputDir: string, backupId: string): void {
   const backupDir = path.join(outputDir, backupId);
@@ -82,5 +82,74 @@ describe("deleteBackupBatch", () => {
 
     expect(result.deleted).toEqual([]);
     expect(result.failed).toEqual([]);
+  });
+});
+
+describe("getBackupDeletionInfo", () => {
+  let tempDir: string;
+
+  beforeEach(() => {
+    tempDir = mkdtempSync(path.join(tmpdir(), "aet-del-info-"));
+  });
+
+  afterEach(() => {
+    if (existsSync(tempDir)) {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("lanza error si el manifest tiene forma inválida", async () => {
+    const backupId = createBackupId("test", new Date(Date.UTC(2026, 0, 1, 0, 1, 0)), "all");
+    const dir = path.join(tempDir, backupId);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(path.join(dir, "manifest.json"), JSON.stringify({ formatVersion: "1.0.0" }));
+
+    await expect(getBackupDeletionInfo(tempDir, backupId)).rejects.toThrow("forma inválida");
+  });
+
+  it("lanza error si el manifest no es JSON válido", async () => {
+    const backupId = createBackupId("test", new Date(Date.UTC(2026, 0, 1, 0, 1, 0)), "all");
+    const dir = path.join(tempDir, backupId);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(path.join(dir, "manifest.json"), "{no-es-json");
+
+    await expect(getBackupDeletionInfo(tempDir, backupId)).rejects.toThrow("no es JSON válido");
+  });
+
+  it("lanza error si no hay manifest", async () => {
+    const backupId = createBackupId("test", new Date(Date.UTC(2026, 0, 1, 0, 1, 0)), "all");
+    mkdirSync(path.join(tempDir, backupId), { recursive: true });
+
+    await expect(getBackupDeletionInfo(tempDir, backupId)).rejects.toThrow("No se encontro manifest");
+  });
+
+  it("devuelve información del backup con manifest válido", async () => {
+    const backupId = createBackupId("test", new Date(Date.UTC(2026, 0, 1, 0, 1, 0)), "all");
+    const dir = path.join(tempDir, backupId);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(
+      path.join(dir, "manifest.json"),
+      JSON.stringify({
+        formatVersion: "1.0.0",
+        exportedAt: "2026-01-01T00:00:00.000Z",
+        endpoint: "https://example.test/v1",
+        projectId: "test",
+        modules: ["project", "auth"],
+        counts: {},
+        restoreOrder: ["auth"],
+        warnings: [],
+        checksums: {},
+        moduleStatus: { auth: "complete" },
+      }),
+    );
+    writeFileSync(path.join(dir, "data.ndjson"), "{}\n");
+
+    const info = await getBackupDeletionInfo(tempDir, backupId);
+
+    expect(info.backupId).toBe(backupId);
+    expect(info.projectId).toBe("test");
+    // manifest.json + data.ndjson
+    expect(info.fileCount).toBe(2);
+    expect(info.totalSizeBytes).toBeGreaterThan(0);
   });
 });

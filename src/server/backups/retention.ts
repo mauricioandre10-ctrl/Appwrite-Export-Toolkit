@@ -1,6 +1,18 @@
+import { readdir, readFile, rm, stat } from "node:fs/promises";
+import path from "node:path";
+
 import { logger } from "../utils/logger";
-import { listBackupSummaries } from "./catalog";
+import { isSafeBackupId } from "../backup/paths";
+import { listBackupSummaries, type BackupSummary } from "./catalog";
 import { deleteBackup } from "./delete-catalog";
+
+/** Opciones de la pasada de retención. */
+export type RetentionOptions = {
+  /** ID del backup actual (el recién exportado): nunca se borra, aunque exceda el límite. */
+  keep?: string;
+  /** Edad mínima (ms) de un directorio huérfano sin manifest para barrerlo (default: 24 h). */
+  orphanMaxAgeMs?: number;
+};
 
 /** Resultado de una pasada de retención: backups eliminados y backups conservados (IDs). */
 export type RetentionResult = {
@@ -8,34 +20,65 @@ export type RetentionResult = {
   kept: string[];
 };
 
+/** Edad por defecto de un directorio huérfano antes de barrerlo: 24 horas. */
+const DEFAULT_ORPHAN_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
 /**
  * Aplica la política de retención: conserva los `maxRetention` backups más recientes
  * y elimina los excedentes (los más antiguos).
  *
- * `listBackupSummaries` devuelve los backups ordenados del más reciente al más antiguo,
- * por lo que los primeros `maxRetention` se conservan y el resto se elimina.
+ * Reglas de protección:
+ * - El backup indicado en `opts.keep` (el recién exportado) nunca se borra, aunque
+ *   exceda el límite configurado.
+ * - Los backups con algún módulo en estado `failed` en su `moduleStatus` NO cuentan
+ *   para la retención: un export fallido no debe empujar hacia el borrado a los buenos.
+ * - Los directorios huérfanos (sin manifest legible, típicamente exports muertos a
+ *   mitad) con mtime mayor a 24 h se barrer del directorio de salida.
+ *
+ * `listBackupSummaries` devuelve los backups ordenados del más reciente al más antiguo
+ * (por `finishedAt ?? exportedAt`), por lo que los primeros `maxRetention` elegibles se
+ * conservan y el resto se elimina.
  *
  * @param outputDir - Directorio raíz donde se almacenan los backups.
- * @param maxRetention - Número máximo de copias a conservar. `0` desactiva la retención.
+ * @param maxRetention - Número máximo de copias a conservar. `0` desactiva la retención
+ *   (aun así se barrerán los huérfanos caducos).
+ * @param opts - Opciones: `keep` (backup actual a proteger) y `orphanMaxAgeMs`.
  * @returns Los IDs de los backups eliminados y conservados.
  * @throws {Error} Si `maxRetention` no es un entero no negativo.
  */
-export async function pruneRetainedBackups(outputDir: string, maxRetention: number): Promise<RetentionResult> {
+export async function pruneRetainedBackups(
+  outputDir: string,
+  maxRetention: number,
+  opts: RetentionOptions = {},
+): Promise<RetentionResult> {
   if (!Number.isInteger(maxRetention) || maxRetention < 0) {
     throw new Error("maxRetention must be a non-negative integer");
   }
 
+  const orphanMaxAgeMs = opts.orphanMaxAgeMs ?? DEFAULT_ORPHAN_MAX_AGE_MS;
+  const removed = await sweepOrphanDirectories(outputDir, orphanMaxAgeMs, opts.keep);
+
   if (maxRetention === 0) {
-    return { removed: [], kept: [] };
+    return { removed, kept: [] };
   }
 
   const summaries = await listBackupSummaries(outputDir);
-  const kept = summaries.slice(0, maxRetention).map((summary) => summary.backupId);
-  const toDelete = summaries.slice(maxRetention);
 
-  const removed: string[] = [];
+  // Los backups con algún módulo failed no cuentan para la retención.
+  const eligible = summaries.filter((summary) => !hasFailedModule(summary));
+  const kept = eligible.slice(0, maxRetention).map((summary) => summary.backupId);
+  const toDelete = eligible.slice(maxRetention);
+
+  // El backup actual (keep) nunca se borra, aunque haya caído fuera del límite.
+  if (opts.keep !== undefined && !kept.includes(opts.keep)) {
+    kept.push(opts.keep);
+  }
 
   for (const summary of toDelete) {
+    if (opts.keep !== undefined && summary.backupId === opts.keep) {
+      continue;
+    }
+
     try {
       await deleteBackup(outputDir, summary.backupId);
       removed.push(summary.backupId);
@@ -47,4 +90,72 @@ export async function pruneRetainedBackups(outputDir: string, maxRetention: numb
   }
 
   return { removed, kept };
+}
+
+/** True si el manifest del backup reporta algún módulo en estado `failed`. */
+function hasFailedModule(summary: BackupSummary): boolean {
+  return Object.values(summary.moduleStatus).includes("failed");
+}
+
+/**
+ * Borra directorios huérfanos del directorio de salida: entradas seguras que no tienen
+ * un manifest legible y cuyo mtime supera la edad máxima. Cubre exports muertos antes
+ * de escribir el manifest (A15), que serían invisibles para el catálogo para siempre.
+ *
+ * @returns IDs de los directorios huérfanos barridos.
+ */
+async function sweepOrphanDirectories(outputDir: string, orphanMaxAgeMs: number, keep?: string): Promise<string[]> {
+  const root = path.resolve(outputDir);
+  let entries: string[];
+
+  try {
+    entries = await readdir(root);
+  } catch {
+    return [];
+  }
+
+  const removed: string[] = [];
+  const now = Date.now();
+
+  for (const entry of entries) {
+    if (!isSafeBackupId(entry) || entry === keep) {
+      continue;
+    }
+
+    const entryPath = path.join(root, entry);
+
+    try {
+      const entryStat = await stat(entryPath);
+      if (!entryStat.isDirectory()) {
+        continue;
+      }
+
+      if (await hasReadableManifest(entryPath)) {
+        continue;
+      }
+
+      if (now - entryStat.mtimeMs <= orphanMaxAgeMs) {
+        continue;
+      }
+
+      await rm(entryPath, { recursive: true, force: true });
+      removed.push(entry);
+      logger.info({ backupId: entry, ageMs: now - entryStat.mtimeMs }, "Directorio huérfano de export eliminado por retención");
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : "Unknown error";
+      logger.warn({ backupId: entry, reason }, "Failed to sweep orphan backup directory");
+    }
+  }
+
+  return removed;
+}
+
+/** True si el directorio contiene un manifest.json legible (aunque su forma sea inválida). */
+async function hasReadableManifest(backupRoot: string): Promise<boolean> {
+  try {
+    await readFile(path.join(backupRoot, "manifest.json"), "utf8");
+    return true;
+  } catch {
+    return false;
+  }
 }

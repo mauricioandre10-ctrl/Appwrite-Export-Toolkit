@@ -1,22 +1,36 @@
 import type { JsonObject } from "./types";
 
-const sensitiveKeys = new Set([
+/**
+ * Claves sensibles reconocidas, ya normalizadas (minúsculas, sin `_`/`-`).
+ * La normalización permite match case-insensitive y variante de notación:
+ * `apiKey`, `API_KEY` y `api-key` normalizan todas a `apikey`.
+ */
+const SENSITIVE_KEYS = new Set([
   "password",
   "hash",
-  "hashOptions",
+  "hashoptions",
   "credentials",
-  "serviceAccountJSON",
-  "authKey",
-  "privateKey",
+  "serviceaccountjson",
+  "authkey",
+  "privatekey",
   "certificate",
+  "token",
+  "accesstoken",
+  "refreshtoken",
+  "secret",
+  "secretkey",
+  "apikey",
 ]);
 
 /**
  * Recorre un objeto de forma recursiva y reemplaza los campos sensibles por `"[redacted]"`.
  *
- * Los campos sensibles reconocidos son: `password`, `hash`, `hashOptions`, `credentials`,
- * `serviceAccountJSON`, `authKey`, `privateKey` y `certificate`. Si el valor de un campo
- * sensible es exactamente `false` o `null`, se preserva el valor original (no se redacta).
+ * La detección de claves sensibles es case-insensitive e ignora separadores: se normaliza
+ * cada clave (minúsculas, sin `_` ni `-`) antes de comparar contra el set ampliado, que
+ * incluye además de las clásicas (`password`, `hash`, `privateKey`, …) campos como
+ * `token`, `accessToken`, `refreshToken`, `secret` y `apiKey`/`api_key`.
+ * Si el valor de un campo sensible es exactamente `false` o `null`, se preserva el valor
+ * original (no se redacta), porque suelen ser banderas booleanas, no secretos.
  *
  * Maneja arrays aplicando la redacción a cada elemento. Los valores primitivos y `undefined`
  * se devuelven tal cual. Los objetos se recorren recursivamente creando nuevas copias (no muta
@@ -48,7 +62,7 @@ export function omitSensitiveFields(value: unknown): unknown {
   const output: JsonObject = {};
 
   for (const [key, nestedValue] of Object.entries(value)) {
-    if (sensitiveKeys.has(key) && nestedValue !== false && nestedValue !== null) {
+    if (isSensitiveKey(key) && nestedValue !== false && nestedValue !== null) {
       output[key] = "[redacted]";
       continue;
     }
@@ -57,6 +71,12 @@ export function omitSensitiveFields(value: unknown): unknown {
   }
 
   return output;
+}
+
+/** Normaliza una clave (minúsculas, sin `_` ni `-`) y comprueba si es sensible. */
+function isSensitiveKey(key: string): boolean {
+  const normalized = key.toLowerCase().replaceAll(/[_-]/g, "");
+  return SENSITIVE_KEYS.has(normalized);
 }
 
 /**

@@ -25,12 +25,16 @@ export function stringifyJson(value: unknown): string {
  *
  * @param value - Valor a serializar (objeto, array, primitivo).
  * @returns String con una sola línea JSON terminada en `\n`.
+ * @throws {Error} Si el valor es `undefined` (evita escribir la línea literal `"undefined"` en el NDJSON).
  *
  * @edge-cases
  * - Un objeto con propiedades que contienen `\n` se escapa correctamente en el JSON.
  * - `undefined` en un objeto se omite (comportamiento estándar de `JSON.stringify`).
  */
 export function stringifyNdjson(value: unknown): string {
+  if (value === undefined) {
+    throw new Error("Cannot serialize undefined as an NDJSON line");
+  }
   return `${JSON.stringify(value, bigintReplacer)}\n`;
 }
 

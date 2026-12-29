@@ -6,10 +6,12 @@ import type { BackupManifest } from "../types/backup";
  * Inicializa los campos con valores por defecto:
  * - `modules`: array vacío (se llena durante el export de cada módulo).
  * - `counts`: objeto vacío (se puebla con el conteo de recursos por tipo).
- * - `restoreOrder`: `["auth", "databases", "storage"]` — orden recomendado para restaurar.
+ * - `restoreOrder`: `["auth", "databases", "storage"]` — orden recomendado por defecto;
+ *   el orquestador lo sobrescribe con los módulos exportados realmente.
  * - `warnings`: array vacío (se acumulan advertencias durante el export).
  * - `checksums`: objeto vacío (se puebla con hashes SHA-256 de archivos exportados).
  * - `exportedAt`: timestamp ISO 8601 de la fecha/hora actual del servidor.
+ *   `finishedAt` lo sella {@link finalizeManifest} justo antes de persistir.
  *
  * @param input - Datos del backup a exportar.
  * @param input.formatVersion - Versión del formato de export (ej: `"1.0.0"`).
@@ -40,5 +42,21 @@ export function createInitialManifest(input: {
     manifest.appwriteVersion = input.appwriteVersion;
   }
 
+  return manifest;
+}
+
+/**
+ * Sella un manifest como terminado: escribe `finishedAt` con el timestamp actual.
+ *
+ * Debe invocarse justo antes de persistir `manifest.json` (después de calcular
+ * checksums). La retención ordena los backups por `finishedAt ?? exportedAt`, de
+ * modo que un export largo no parezca más antiguo de lo que es y no sea podado
+ * por error en favor de otro más nuevo.
+ *
+ * @param manifest - Manifest a sellar (se muta y se retorna para encadenar).
+ * @returns El mismo manifest con `finishedAt` establecido.
+ */
+export function finalizeManifest(manifest: BackupManifest): BackupManifest {
+  manifest.finishedAt = new Date().toISOString();
   return manifest;
 }

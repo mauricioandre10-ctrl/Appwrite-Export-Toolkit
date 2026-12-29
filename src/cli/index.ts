@@ -46,6 +46,10 @@ program
     const summary = await exportBackup({ selection, config, services });
 
     process.stdout.write(stringifyJson(summary));
+
+    if (summary.status === "failed") {
+      process.exitCode = 1;
+    }
   });
 
 program

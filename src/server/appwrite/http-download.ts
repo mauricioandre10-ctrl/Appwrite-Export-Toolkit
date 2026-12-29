@@ -9,6 +9,9 @@ import type { ReadableStream as NodeReadableStream } from "node:stream/web";
 import type { AppwriteConfig } from "./config";
 import { withRetry } from "../utils/retry";
 
+/** Timeout por defecto de cada intento de descarga HTTP (120 segundos). */
+const DEFAULT_DOWNLOAD_TIMEOUT_MS = 120_000;
+
 /** Resultado de una descarga de archivo desde Appwrite. */
 export type DownloadResult = {
   /** Ruta local donde se guardó el archivo descargado. */
@@ -47,34 +50,6 @@ export async function downloadStorageFile(input: {
 }
 
 /**
- * Descarga el código fuente o los outputs de un deployment de una función de Appwrite.
- *
- * Construye la URL de descarga siguiendo el patrón:
- * `{endpoint}/functions/{functionId}/deployments/{deploymentId}/download?type={type}`
- *
- * @param input - Objeto con la configuración y parámetros de la descarga.
- * @param input.config - Configuración de Appwrite (endpoint, project ID, API key).
- * @param input.functionId - ID de la función de Appwrite.
- * @param input.deploymentId - ID del deployment específico a descargar.
- * @param input.outputPath - Ruta local donde se guardará el archivo descargado.
- * @param input.type - Tipo de descarga: `"source"` para el código fuente,
- *   `"output"` para los artefactos compilados/build result.
- * @returns Objeto `DownloadResult` con la ruta del archivo, el hash SHA-256 y los bytes totales.
- * @throws {Error} Si la respuesta HTTP no es exitosa (status != 2xx).
- * @throws {Error} Si el body de la respuesta es null (respuesta sin contenido).
- */
-export async function downloadFunctionDeployment(input: {
-  config: AppwriteConfig;
-  functionId: string;
-  deploymentId: string;
-  outputPath: string;
-  type: "source" | "output";
-}): Promise<DownloadResult> {
-  const url = `${input.config.APPWRITE_ENDPOINT}/functions/${encodeURIComponent(input.functionId)}/deployments/${encodeURIComponent(input.deploymentId)}/download?type=${input.type}`;
-  return downloadAppwriteResource({ config: input.config, url, outputPath: input.outputPath });
-}
-
-/**
  * Descarga un recurso desde Appwrite con streaming, hash SHA-256 y reintento.
  *
  * Crea el directorio padre del `outputPath` si no existe (`recursive: true`).
@@ -107,10 +82,13 @@ async function downloadAppwriteResource(input: {
         "X-Appwrite-Project": input.config.APPWRITE_PROJECT_ID,
         "X-Appwrite-Key": input.config.APPWRITE_API_KEY,
       },
+      // AbortSignal.timeout evita que un download colgado estanque el export completo.
+      signal: AbortSignal.timeout(DEFAULT_DOWNLOAD_TIMEOUT_MS),
     });
 
     if (!response.ok || response.body === null) {
-      throw Object.assign(new Error(`Download failed with HTTP ${response.status}: ${await response.text()}`), {
+      // No se persiste el body crudo del error: puede contener datos sensibles o ser arbitrariamente grande.
+      throw Object.assign(new Error(`Download failed with HTTP ${response.status}`), {
         code: response.status,
       });
     }

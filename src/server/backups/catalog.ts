@@ -1,6 +1,9 @@
 import { readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 
+import { logger } from "../utils/logger";
+import { isManifest } from "../manifest/manifest-shape";
+import { isSafeBackupId } from "../backup/paths";
 import type { BackupCounts, BackupManifest } from "../types/backup";
 
 /** Resumen completo de un backup exportado, incluyendo metadatos, estado de los módulos y logs recientes. */
@@ -8,6 +11,8 @@ export type BackupSummary = {
   backupId: string;
   backupRoot: string;
   exportedAt: string;
+  /** Timestamp de finalización del export (si el manifest lo incluye). */
+  finishedAt?: string;
   projectId: string;
   modules: string[];
   counts: BackupCounts;
@@ -29,7 +34,12 @@ export type BackupLogEntry = {
 
 /**
  * Lista todos los backups disponibles en el directorio de salida,
- * leyendo sus manifiestos y devolviendo un resumen ordenado por fecha de exportación.
+ * leyendo sus manifiestos y devolviendo un resumen ordenado por fecha de finalización
+ * (`finishedAt ?? exportedAt`).
+ *
+ * Un directorio sin manifest, con un manifest ilegible o con forma inválida se omite
+ * con un warning en el log en vez de abortar el listado completo: un solo backup
+ * corrupto no debe tumbar el dashboard ni la retención.
  *
  * @param outputDir - Directorio raíz donde se encuentran los backups.
  * @returns Arreglo de resúmenes de backups, ordenados del más reciente al más antiguo.
@@ -57,26 +67,37 @@ export async function listBackupSummaries(outputDir: string): Promise<BackupSumm
         return null;
       }
 
-       return {
-         backupId,
-         backupRoot,
-         exportedAt: manifest.exportedAt,
-         projectId: manifest.projectId,
-         modules: [...manifest.modules],
-         counts: manifest.counts,
-         warnings: manifest.warnings.length,
-         warningMessages: [...manifest.warnings],
-         checksums: Object.keys(manifest.checksums).length,
-         moduleStatus: manifest.moduleStatus ?? {},
-         progress: calculateProgress(manifest.moduleStatus ?? {}),
-         latestLogs: await readBackupLogs(backupRoot, 8),
-       } satisfies BackupSummary;
+      const summary: BackupSummary = {
+        backupId,
+        backupRoot,
+        exportedAt: manifest.exportedAt,
+        projectId: manifest.projectId,
+        modules: [...manifest.modules],
+        counts: manifest.counts,
+        warnings: manifest.warnings.length,
+        warningMessages: [...manifest.warnings],
+        checksums: Object.keys(manifest.checksums).length,
+        moduleStatus: manifest.moduleStatus ?? {},
+        progress: calculateProgress(manifest.moduleStatus ?? {}),
+        latestLogs: await readBackupLogs(backupRoot, 8),
+      };
+
+      if (manifest.finishedAt !== undefined) {
+        summary.finishedAt = manifest.finishedAt;
+      }
+
+      return summary;
     }),
   );
 
   return summaries
     .filter(isBackupSummary)
-    .sort((a, b) => b.exportedAt.localeCompare(a.exportedAt));
+    .sort((a, b) => sortKey(b).localeCompare(sortKey(a)));
+}
+
+/** Clave de ordenación: fin del export si existe, si no inicio del export. */
+function sortKey(summary: BackupSummary): string {
+  return summary.finishedAt ?? summary.exportedAt;
 }
 
 /**
@@ -184,14 +205,18 @@ export function resolveManagedBackupPath(outputDir: string, backupId: string): s
   return backupRoot;
 }
 
-function isSafeBackupId(value: string): boolean {
-  return /^[A-Za-z0-9._-]+$/.test(value);
-}
-
 async function readManifest(manifestPath: string): Promise<BackupManifest | null> {
+  let parsed: unknown;
   try {
-    return JSON.parse(await readFile(manifestPath, "utf8")) as BackupManifest;
+    parsed = JSON.parse(await readFile(manifestPath, "utf8"));
   } catch {
     return null;
   }
+
+  if (!isManifest(parsed)) {
+    logger.warn({ manifestPath }, "Manifest con forma inválida; el backup se omite del catálogo");
+    return null;
+  }
+
+  return parsed;
 }

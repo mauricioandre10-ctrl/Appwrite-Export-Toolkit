@@ -1,6 +1,7 @@
-import { readdir, stat, rm } from "node:fs/promises";
+import { readdir, readFile, stat, rm } from "node:fs/promises";
 import path from "node:path";
 
+import { isManifest } from "../manifest/manifest-shape";
 import type { BackupManifest } from "../types/backup";
 import { resolveManagedBackupPath } from "./catalog";
 
@@ -27,12 +28,24 @@ export async function getBackupDeletionInfo(outputDir: string, backupId: string)
   const backupRoot = resolveManagedBackupPath(outputDir, backupId);
   const manifestPath = path.join(backupRoot, "manifest.json");
 
-  let manifest: BackupManifest;
+  let raw: string;
   try {
-    manifest = JSON.parse(await import("node:fs/promises").then((fs) => fs.readFile(manifestPath, "utf8"))) as BackupManifest;
+    raw = await readFile(manifestPath, "utf8");
   } catch {
     throw new Error(`No se encontro manifest para backup ${backupId}`);
   }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error(`El manifest de backup ${backupId} no es JSON válido`);
+  }
+
+  if (!isManifest(parsed)) {
+    throw new Error(`El manifest de backup ${backupId} tiene una forma inválida`);
+  }
+  const manifest: BackupManifest = parsed;
 
   const { size, files } = await measureDirectory(backupRoot);
 

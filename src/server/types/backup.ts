@@ -27,8 +27,10 @@ export type BackupCounts = {
 export type BackupManifest = {
   /** Versión del formato de export. */
   formatVersion: string;
-  /** Timestamp ISO 8601 de cuándo se realizó el export. */
+  /** Timestamp ISO 8601 de cuándo se inició el export. */
   exportedAt: string;
+  /** Timestamp ISO 8601 de cuándo terminó el export (justo antes de persistir el manifest). */
+  finishedAt?: string;
   /** Versión de Appwrite de origen (si se pudo determinar). */
   appwriteVersion?: string;
   /** Endpoint del servidor Appwrite del que se exportó. */

@@ -9,11 +9,34 @@ export type RetryOptions = {
   onRetry?: (input: { attempt: number; delayMs: number; error: unknown }) => void | Promise<void>;
 };
 
+/** Códigos de sistema (syscall) que indican errores de red transitorios. */
+const NETWORK_ERROR_CODES = new Set([
+  "ECONNRESET",
+  "ECONNREFUSED",
+  "ECONNABORTED",
+  "ETIMEDOUT",
+  "EPIPE",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "ENETDOWN",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+]);
+
 /**
  * Ejecuta una operación asíncrona con reintentos y backoff exponencial si ocurre un error transitorio.
  *
- * La fórmula de backoff es: `min(maxDelayMs, baseDelayMs * 2^(attempt - 1))`.
- * Por defecto: intento 1 = 300ms, intento 2 = 600ms, intento 3 = 1200ms (capped a 3000ms).
+ * La fórmula de backoff es: `min(maxDelayMs, baseDelayMs * 2^(attempt - 1))`, con jitter
+ * multiplicativo (`delay * (0.5 + random/2)`) para evitar que clientes concurrentes reintenten
+ * en exactamente los mismos instantes.
+ *
+ * Solo se reintentan errores transitorios:
+ * - Códigos HTTP 408, 425, 429 y >= 500 (el 409 NO se reintenta: es un conflicto de estado,
+ *   no un fallo transitorio).
+ * - Códigos de sistema de red conocidos (ECONNRESET, ETIMEDOUT, …).
+ * - `TypeError` sin código (típico fallo de red de `fetch`).
+ *
+ * El resto de errores (4xx de lógica, errores de programación) se propagan de inmediato.
  *
  * @typeParam T - Tipo del valor retornado por la operación.
  * @param operation - Función asíncrona que se ejecuta en cada intento. Se invoca una vez
@@ -23,8 +46,7 @@ export type RetryOptions = {
  * @param options.baseDelayMs - Delay base en milisegundos para el backoff (default: 300).
  * @param options.maxDelayMs - Delay máximo en milisegundos para el backoff (default: 3000).
  * @param options.shouldRetry - Predicate que decide si se reintenta dado un error.
- *   Si retorna `true`, se reintenta. Por defecto reintenta errores con códigos 408, 409,
- *   425, 429 o >= 500, y cualquier error sin código numérico.
+ *   Si retorna `true`, se reintenta. Por defecto usa la clasificación transitoria descrita arriba.
  * @param options.onRetry - Callback que se ejecuta antes de cada espera, recibe el número
  *   de intento actual, el delay calculado y el error. Puede ser async.
  * @returns El resultado de la operación si tiene éxito en cualquier intento.
@@ -59,7 +81,8 @@ export async function withRetry<T>(operation: () => Promise<T>, options: RetryOp
         throw error;
       }
 
-      const delayMs = Math.min(maxDelayMs, baseDelayMs * 2 ** (attempt - 1));
+      const backoffMs = Math.min(maxDelayMs, baseDelayMs * 2 ** (attempt - 1));
+      const delayMs = Math.round(backoffMs * (0.5 + Math.random() / 2));
       await options.onRetry?.({ attempt, delayMs, error });
       await sleep(delayMs);
     }
@@ -70,16 +93,23 @@ export async function withRetry<T>(operation: () => Promise<T>, options: RetryOp
 
 function isRetryableError(error: unknown): boolean {
   if (!isObject(error)) {
-    return true;
+    // Errores no-objeto (strings, numbers) son bugs, no fallos transitorios.
+    return false;
   }
 
-  const code = typeof error.code === "number" ? error.code : undefined;
+  const code = error.code;
 
-  if (code === undefined) {
-    return true;
+  if (typeof code === "number") {
+    // 409 (conflict) es un estado, no una falla transitoria: no reintentar.
+    return code === 408 || code === 425 || code === 429 || code >= 500;
   }
 
-  return code === 408 || code === 409 || code === 425 || code === 429 || code >= 500;
+  if (typeof code === "string") {
+    return NETWORK_ERROR_CODES.has(code);
+  }
+
+  // Sin código: solo se reintenta el fallo de red típico de fetch (TypeError).
+  return error instanceof TypeError;
 }
 
 function sleep(ms: number): Promise<void> {
