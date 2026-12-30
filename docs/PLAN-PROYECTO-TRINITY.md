@@ -98,10 +98,35 @@ Cada fase cierra con `npm run check` (lint + typecheck + tests) y `npm run build
 - [ ] Ningún log ni respuesta de API contiene keys (test de redacción).
 - [ ] Rutas nuevas pasan sesión+CSRF+rate limit (test de rechazo 401/403/429).
 
+### Fase 1.5 — "Ajustes de campo": retención por proyecto + identidad legible
+*Feedback de producción (2026-12-30, operador con 2 proyectos: neofit + migrapp). Dos dolores diarios que además son prerrequisito visual de la Fase 2.*
+
+**Decisiones aprobadas por el operador:**
+- Retención: `BACKUP_MAX_RETENTION` pasa a significar **N copias POR proyecto** (mismo N global; sin envs por proyecto).
+- Nombre del proyecto default: env opcional **`APPWRITE_PROJECT_NAME`** (si falta → "Default (env)").
+
+**Alcance:**
+- `retention.ts`: agrupar elegibles por `projectId` (orden recencia intacto) y conservar N por grupo. Protecciones existentes sin cambios: `keep` (recién exportado), failed-excluido del cómpto, barrido de huérfanos >24h, límite 0 = sin poda de cantidad. Firma sin cambios.
+- Manifest: campo **opcional `projectName`** (aditivo, patrón `finishedAt`): se escribe al export resolving vía registro (match endpoint+projectId) y se lee para backups viejos (resolución en catálogo). Validadores/shape: aceptan el campo opcional; manifests viejos siguen parseando.
+- Registry: lee `APPWRITE_PROJECT_NAME` para el perfil default + `resolveProjectName(endpoint, projectId)`.
+- Catálogo: `BackupSummary.projectName?` (manifest → registro → undefined; la UI decide el fallback).
+- Descarga: `.tar.gz` con nombre amable `{proyecto}_{YYYY-MM-DD_HH-mm}.tar.gz` (sanitize ASCII, fallback al `{backupId}.tar.gz` actual). **El backupId en disco no cambia** (paths/validadores intactos).
+- UI: pill del proyecto en card del último backup e historial (fallback: projectId truncado); **filtro por proyecto** con chips en el historial (oculto con ≤1 proyecto); aria-labels con nombre amable; copia de retención actualizada a "por proyecto".
+- Tests: retención por proyecto (2 grupos, failed por grupo, keep cross-grupo, huérfanos, límite 0), nombre default por env, `resolveProjectName`, helper de filename.
+
+**Criterios de aceptación:**
+- [ ] Con 2 proyectos y límite N, cada proyecto conserva N copias: un export de neofit NUNCA borra backups de migrapp.
+- [ ] Backups viejos (sin `projectName`) se muestran con nombre amable vía registro, o projectId truncado como último recurso.
+- [ ] El `.tar.gz` baja como `neofit_2026-12-30_03-00.tar.gz` (o fallback si el nombre no resuelve).
+- [ ] Caso de 1 proyecto: comportamiento IDÉNTICO al actual (mismo criterio que F1).
+
 ### Fase 2 — "Oak Ridge": cron multi-proyecto
 *La producción en escala: programar los backups de todos los proyectos.*
 
+**Caso que lo motiva (operador, 2026-12-30):** "neofit a las 3 de la mañana y migrapp a las 18" = dos schedules, cada uno con un solo proyecto en `projectIds`.
+
 **Alcance:**
+- Reutiliza el `project-picker` y la identidad (chips por nombre) de las Fases 1/1.5 — nada de selectores nuevos.
 - `scheduleSchema` gana `projectIds[]` **opcional** (vacío = default de siempre → el schedule "neofit diario" no se toca).
 - El runner ejecuta los N exports **secuenciales** por tick (evita picos contra Appwrite), con historial por proyecto dentro del schedule.
 - UI: el form de schedule permite elegir varios proyectos; la card muestra estado por proyecto.
