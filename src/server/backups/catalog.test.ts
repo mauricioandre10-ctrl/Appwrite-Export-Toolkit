@@ -19,6 +19,16 @@ vi.mock("../utils/logger", () => ({
   },
 }));
 
+// El registro de proyectos se mockea para que la resolución de projectName
+// (manifest ?? registro) sea determinista sin depender de las envs del proceso.
+const { resolveProjectNameMock } = vi.hoisted(() => ({
+  resolveProjectNameMock: vi.fn((): string | null => null),
+}));
+
+vi.mock("../projects/registry", () => ({
+  resolveProjectName: resolveProjectNameMock,
+}));
+
 function makeBackup(outputDir: string, backupId: string, manifest: unknown): void {
   const dir = path.join(outputDir, backupId);
   mkdirSync(dir, { recursive: true });
@@ -46,6 +56,8 @@ describe("listBackupSummaries", () => {
 
   beforeEach(() => {
     tempDir = mkdtempSync(path.join(tmpdir(), "aet-catalog-"));
+    resolveProjectNameMock.mockReset();
+    resolveProjectNameMock.mockReturnValue(null);
   });
 
   afterEach(() => {
@@ -113,6 +125,33 @@ describe("listBackupSummaries", () => {
     const summaries = await listBackupSummaries(tempDir);
 
     expect(summaries[0]!.finishedAt).toBe("2026-01-01T00:10:00.000Z");
+  });
+
+  it("usa el projectName del manifest cuando existe (sin tocar el registro)", async () => {
+    makeBackup(tempDir, "bkp_nuevo", validManifest("2026-01-01T00:00:00.000Z", { projectName: "neofit" }));
+
+    const summaries = await listBackupSummaries(tempDir);
+
+    expect(summaries[0]!.projectName).toBe("neofit");
+    expect(resolveProjectNameMock).not.toHaveBeenCalled();
+  });
+
+  it("resuelve projectName vía registro para backups viejos sin el campo", async () => {
+    resolveProjectNameMock.mockReturnValue("Migrapp");
+    makeBackup(tempDir, "bkp_viejo", validManifest("2026-01-01T00:00:00.000Z"));
+
+    const summaries = await listBackupSummaries(tempDir);
+
+    expect(resolveProjectNameMock).toHaveBeenCalledWith("https://example.test/v1", "test");
+    expect(summaries[0]!.projectName).toBe("Migrapp");
+  });
+
+  it("deja projectName undefined cuando ni el manifest ni el registro resuelven", async () => {
+    makeBackup(tempDir, "bkp_sin_nombre", validManifest("2026-01-01T00:00:00.000Z"));
+
+    const summaries = await listBackupSummaries(tempDir);
+
+    expect(summaries[0]!.projectName).toBeUndefined();
   });
 });
 

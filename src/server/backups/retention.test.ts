@@ -1,9 +1,9 @@
 /**
- * Tests para la política de retención (pruneRetainedBackups).
- * Cubre el borrado de las copias más antiguas al superar el límite, el límite 0,
- * la protección del backup actual (`keep`), la exclusión de backups con módulos
- * failed y sin manifest válido, la ordenación por `finishedAt ?? exportedAt` y
- * el barrido de directorios huérfanos caducos (A15).
+ * Tests para la política de retención POR PROYECTO (pruneRetainedBackups).
+ * Cubre el borrado de las copias más antiguas por proyecto al superar el límite,
+ * el límite 0, la protección del backup actual (`keep`), la exclusión de backups
+ * con módulos failed por grupo, la ordenación por `finishedAt ?? exportedAt`,
+ * los grupos sin projectId y el barrido de directorios huérfanos caducos (A15).
  */
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
@@ -16,6 +16,8 @@ import { pruneRetainedBackups } from "./retention";
 type ManifestOverrides = {
   moduleStatus?: Record<string, string>;
   finishedAt?: string;
+  projectId?: string;
+  projectName?: string;
 };
 
 /** Crea un backup falso con manifest mínimo para que sea listable por listBackupSummaries. */
@@ -26,7 +28,7 @@ function makeFakeBackup(outputDir: string, backupId: string, exportedAt: string,
     formatVersion: "1.0.0",
     exportedAt,
     endpoint: "https://example.test/v1",
-    projectId: "test",
+    projectId: overrides.projectId ?? "test",
     modules: ["project", "auth"],
     counts: {},
     restoreOrder: ["auth"],
@@ -34,6 +36,9 @@ function makeFakeBackup(outputDir: string, backupId: string, exportedAt: string,
     checksums: {},
     moduleStatus: overrides.moduleStatus ?? { auth: "complete" },
   };
+  if (overrides.projectName !== undefined) {
+    manifest.projectName = overrides.projectName;
+  }
   if (overrides.finishedAt !== undefined) {
     manifest.finishedAt = overrides.finishedAt;
   }
@@ -66,7 +71,17 @@ describe("pruneRetainedBackups", () => {
     return ids;
   }
 
-  it("conserva las 5 más recientes y elimina las más antiguas", async () => {
+  /** Crea backups del proyecto `projectId` con los minutos dados; devuelve ids del más reciente al más antiguo. */
+  function createBackupsFor(projectId: string, minutesNewestToOldest: number[]): string[] {
+    return minutesNewestToOldest.map((minute) => {
+      const date = new Date(Date.UTC(2026, 0, 1, 0, minute, 0));
+      const backupId = createBackupId(projectId, date, "all");
+      makeFakeBackup(tempDir, backupId, date.toISOString(), { projectId });
+      return backupId;
+    });
+  }
+
+  it("conserva las 5 más recientes y elimina las más antiguas (proyecto único)", async () => {
     const idsNewestToOldest = createBackups(8);
 
     const result = await pruneRetainedBackups(tempDir, 5);
@@ -146,6 +161,105 @@ describe("pruneRetainedBackups", () => {
     expect(existsSync(path.join(tempDir, second))).toBe(true);
     // El failed no se borra automáticamente (no cuenta, pero tampoco se poda).
     expect(existsSync(path.join(tempDir, failed))).toBe(true);
+  });
+
+  it("retención por proyecto: 2 proyectos × 3 backups con límite 2 conserva 2+2 y borra 1+1", async () => {
+    // alpha (minutos 6,5,4) es entero más reciente que beta (minutos 3,2,1).
+    const alpha = createBackupsFor("alpha", [6, 5, 4]);
+    const beta = createBackupsFor("beta", [3, 2, 1]);
+
+    const result = await pruneRetainedBackups(tempDir, 2);
+
+    // Cada grupo conserva sus 2 más recientes; se poda el más antiguo de CADA uno.
+    expect(result.kept).toEqual([alpha[0], alpha[1], beta[0], beta[1]]);
+    expect(result.removed).toEqual([alpha[2], beta[2]]);
+
+    for (const removedId of result.removed) {
+      expect(existsSync(path.join(tempDir, removedId))).toBe(false);
+    }
+    for (const keptId of result.kept) {
+      expect(existsSync(path.join(tempDir, keptId))).toBe(true);
+    }
+  });
+
+  it("retención por proyecto: un export de un proyecto nunca borra backups de otro", async () => {
+    const alpha = createBackupsFor("alpha", [4, 3, 2]);
+    const beta = createBackupsFor("beta", [1]);
+
+    // Límite 1: alpha se poda a su más reciente; beta (1 copia) queda intacta.
+    const result = await pruneRetainedBackups(tempDir, 1);
+
+    expect(result.kept).toContain(beta[0]);
+    expect(existsSync(path.join(tempDir, beta[0]!))).toBe(true);
+    expect(result.removed).toEqual([alpha[1], alpha[2]]);
+  });
+
+  it("retención por proyecto: los backups failed no cuentan por grupo", async () => {
+    // alpha: newest (min 6), failed (min 5), oldest (min 4). beta: 2 completos.
+    const alphaNew = createBackupsFor("alpha", [6]);
+    const alphaOld = createBackupsFor("alpha", [4]);
+    const alphaFailedDate = new Date(Date.UTC(2026, 0, 1, 0, 5, 0));
+    const alphaFailed = createBackupId("alpha", alphaFailedDate, "all");
+    makeFakeBackup(tempDir, alphaFailed, alphaFailedDate.toISOString(), {
+      projectId: "alpha",
+      moduleStatus: { auth: "failed" },
+    });
+
+    const beta = createBackupsFor("beta", [3, 2]);
+
+    // max=1 por grupo: alpha conserva sólo alphaNew (failed no cuenta, oldest se poda);
+    // beta conserva su más reciente y poda el segundo.
+    const result = await pruneRetainedBackups(tempDir, 1);
+
+    expect(result.removed).toEqual([alphaOld[0], beta[1]]);
+    expect(result.kept).toEqual([alphaNew[0], beta[0]]);
+    // El failed no se borra (no cuenta, pero tampoco se poda).
+    expect(existsSync(path.join(tempDir, alphaFailed))).toBe(true);
+  });
+
+  it("retención por proyecto: keep protege aunque caiga fuera del límite de su grupo", async () => {
+    // beta tiene 3 copias y límite 1; el keep es la MÁS ANTIGUA (fuera del límite).
+    const beta = createBackupsFor("beta", [3, 2, 1]);
+    const oldest = beta[2]!;
+
+    const result = await pruneRetainedBackups(tempDir, 1, { keep: oldest });
+
+    expect(existsSync(path.join(tempDir, oldest))).toBe(true);
+    expect(result.kept).toContain(oldest);
+    expect(result.removed).toEqual([beta[1]]);
+  });
+
+  it("retención por proyecto: un grupo sin projectId se trata como su propio grupo", async () => {
+    // Dos backups sin projectId identificable: NUNCA se mezclan entre sí ni con
+    // otros grupos; cada uno es su propio grupo y con límite 1 ambos sobreviven.
+    const noProjectA = createBackupsFor("", [2]);
+    const noProjectB = createBackupsFor("", [1]);
+    const conProjecto = createBackupsFor("alpha", [9, 8]);
+
+    const result = await pruneRetainedBackups(tempDir, 1);
+
+    expect(result.kept).toEqual([conProjecto[0], noProjectA[0], noProjectB[0]]);
+    expect(result.removed).toEqual([conProjecto[1]]);
+    expect(existsSync(path.join(tempDir, noProjectA[0]!))).toBe(true);
+    expect(existsSync(path.join(tempDir, noProjectB[0]!))).toBe(true);
+  });
+
+  it("retención por proyecto: el barrido de huérfanos >24h se aplica igual", async () => {
+    const alpha = createBackupsFor("alpha", [6, 5]);
+    const beta = createBackupsFor("beta", [4]);
+
+    const staleOrphan = createBackupId("beta", new Date(Date.UTC(2026, 0, 1, 0, 3, 0)), "all");
+    mkdirSync(path.join(tempDir, staleOrphan));
+    const staleTime = (Date.now() - 48 * 60 * 60 * 1000) / 1000;
+    utimesSync(path.join(tempDir, staleOrphan), staleTime, staleTime);
+
+    const result = await pruneRetainedBackups(tempDir, 1);
+
+    // Huérfano caduco barrido además de la poda por proyecto (alpha podó la suya).
+    expect(result.removed).toContain(staleOrphan);
+    expect(existsSync(path.join(tempDir, staleOrphan))).toBe(false);
+    expect(result.kept).toEqual([alpha[0], beta[0]]);
+    expect(result.removed).toContain(alpha[1]);
   });
 
   it("ordena por finishedAt ?? exportedAt: un export largo y terminador reciente sobrevive", async () => {

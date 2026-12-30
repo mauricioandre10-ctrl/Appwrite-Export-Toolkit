@@ -18,6 +18,7 @@ import type { BackupManifest } from "../types/backup";
  * @param input.endpoint - Endpoint del servidor Appwrite de origen.
  * @param input.projectId - ID del proyecto de Appwrite exportado.
  * @param input.appwriteVersion - Versión de Appwrite detectada en el servidor origen (opcional).
+ * @param input.projectName - Nombre legible del proyecto (opcional; solo se incluye si viene).
  * @returns Objeto `BackupManifest` con los metadatos inicializados y listo para poblar.
  */
 export function createInitialManifest(input: {
@@ -25,6 +26,7 @@ export function createInitialManifest(input: {
   endpoint: string;
   projectId: string;
   appwriteVersion?: string;
+  projectName?: string;
 }): BackupManifest {
   const manifest: BackupManifest = {
     formatVersion: input.formatVersion,
@@ -40,6 +42,10 @@ export function createInitialManifest(input: {
 
   if (input.appwriteVersion !== undefined) {
     manifest.appwriteVersion = input.appwriteVersion;
+  }
+
+  if (input.projectName !== undefined) {
+    manifest.projectName = input.projectName;
   }
 
   return manifest;

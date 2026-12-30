@@ -37,7 +37,11 @@ export type BackupManifest = {
   endpoint: string;
   /** ID del proyecto de Appwrite exportado. */
   projectId: string;
-  /** Nombre del proyecto de Appwrite exportado. */
+  /**
+   * Nombre legible del proyecto de Appwrite exportado (resuelto vía el registro
+   * de proyectos). Campo opcional y aditivo: ausente en backups creados antes
+   * de la Fase 1.5 TRINITY; los consumidores deben tratarlo como opcional.
+   */
   projectName?: string;
   /** Módulos que fueron exportados en este backup. */
   modules: BackupModule[];

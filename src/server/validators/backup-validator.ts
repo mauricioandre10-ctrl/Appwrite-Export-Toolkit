@@ -740,6 +740,7 @@ function isManifest(value: unknown): value is BackupManifest {
     typeof value.exportedAt === "string" &&
     typeof value.endpoint === "string" &&
     typeof value.projectId === "string" &&
+    (value.projectName === undefined || typeof value.projectName === "string") &&
     Array.isArray(value.modules) &&
     isObject(value.counts) &&
     Array.isArray(value.restoreOrder) &&

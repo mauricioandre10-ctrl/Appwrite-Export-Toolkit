@@ -16,7 +16,7 @@ type Registry = typeof import("./registry");
 const NUMBERED_ENV_KEYS = ["00", "01", "02", "03", "24", "25"].flatMap((nn) =>
   ["NAME", "ENDPOINT", "ID", "API_KEY"].map((field) => `PROJECT_${nn}_${field}`),
 );
-const LEGACY_ENV_KEYS = ["APPWRITE_ENDPOINT", "APPWRITE_PROJECT_ID", "APPWRITE_API_KEY"];
+const LEGACY_ENV_KEYS = ["APPWRITE_ENDPOINT", "APPWRITE_PROJECT_ID", "APPWRITE_API_KEY", "APPWRITE_PROJECT_NAME"];
 const ALL_ENV_KEYS = [...NUMBERED_ENV_KEYS, ...LEGACY_ENV_KEYS];
 
 describe("projects/registry", () => {
@@ -190,6 +190,70 @@ describe("projects/registry", () => {
       expect(registry.getProject("01")?.name).toBe("neofit");
       expect(registry.getProject("02")).toBeNull();
       expect(registry.getProject("")).toBeNull();
+    });
+  });
+
+  describe("APPWRITE_PROJECT_NAME (nombre del proyecto default)", () => {
+    it("overrides the legacy default name when set", async () => {
+      setLegacy();
+      process.env.APPWRITE_PROJECT_NAME = "neofit";
+
+      const registry = await freshRegistry();
+      expect(registry.getProjects()[0]?.name).toBe("neofit");
+      expect(registry.listProjectSummaries()[0]?.name).toBe("neofit");
+    });
+
+    it("falls back to 'Default (env)' when the env is missing", async () => {
+      setLegacy();
+
+      const registry = await freshRegistry();
+      expect(registry.getProjects()[0]?.name).toBe("Default (env)");
+    });
+
+    it("falls back to 'Default (env)' when the env is empty", async () => {
+      setLegacy();
+      process.env.APPWRITE_PROJECT_NAME = "";
+
+      const registry = await freshRegistry();
+      expect(registry.getProjects()[0]?.name).toBe("Default (env)");
+    });
+
+    it("does not break the fail-closed legacy rule when only the name is set", async () => {
+      // APPWRITE_PROJECT_NAME sola no forma legacy: no crea proyecto ni valida nada.
+      process.env.APPWRITE_PROJECT_NAME = "neofit";
+
+      const registry = await freshRegistry();
+      expect(registry.getProjects()).toEqual([]);
+    });
+  });
+
+  describe("resolveProjectName", () => {
+    it("returns the name for an exact endpoint+projectId match", async () => {
+      setLegacy();
+      setProject("01", "neofit");
+
+      const registry = await freshRegistry();
+      expect(registry.resolveProjectName("https://legacy.example.com/v1", "legacy-pid")).toBe("Default (env)");
+      expect(registry.resolveProjectName("https://01.example.com/v1", "pid-01")).toBe("neofit");
+    });
+
+    it("returns null when the endpoint does not match", async () => {
+      setProject("01", "neofit");
+
+      const registry = await freshRegistry();
+      expect(registry.resolveProjectName("https://otro.example.com/v1", "pid-01")).toBeNull();
+    });
+
+    it("returns null when the projectId does not match", async () => {
+      setProject("01", "neofit");
+
+      const registry = await freshRegistry();
+      expect(registry.resolveProjectName("https://01.example.com/v1", "pid-otro")).toBeNull();
+    });
+
+    it("returns null when the registry is empty", async () => {
+      const registry = await freshRegistry();
+      expect(registry.resolveProjectName("https://legacy.example.com/v1", "legacy-pid")).toBeNull();
     });
   });
 

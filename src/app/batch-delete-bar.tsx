@@ -7,6 +7,13 @@ import { CsrfTokenInput } from "./csrf-token";
 type ServerAction = (formData: FormData) => Promise<void>;
 
 /**
+ * Checkboxes operables para el borrado en lote: excluye los deshabilitados
+ * (filas ocultas por el filtro de proyecto, Fase 1.5) — esos inputs no se
+ * envían con el form, así que tampoco deben contarse ni marcarse aquí.
+ */
+const OPERABLE_SELECTOR = 'input[name="backupIds"]:not([disabled])';
+
+/**
  * Barra de borrado masivo: checkbox "seleccionar todos", contador de backups
  * marcados y boton que abre la confirmacion de borrado en lote.
  *
@@ -34,7 +41,7 @@ export function BatchDeleteBar({
     }
 
     const refresh = () => {
-      const checks = container.querySelectorAll<HTMLInputElement>('input[name="backupIds"]');
+      const checks = container.querySelectorAll<HTMLInputElement>(OPERABLE_SELECTOR);
       const checked = [...checks].filter((item) => item.checked);
       setCount(checked.length);
       setAllChecked(checks.length > 0 && checked.length === checks.length);
@@ -52,11 +59,11 @@ export function BatchDeleteBar({
       return;
     }
     container
-      .querySelectorAll<HTMLInputElement>('input[name="backupIds"]')
+      .querySelectorAll<HTMLInputElement>(OPERABLE_SELECTOR)
       .forEach((item) => {
         item.checked = checked;
       });
-    const length = container.querySelectorAll('input[name="backupIds"]').length;
+    const length = container.querySelectorAll(OPERABLE_SELECTOR).length;
     setCount(checked ? length : 0);
     setAllChecked(checked);
     setIndeterminate(false);

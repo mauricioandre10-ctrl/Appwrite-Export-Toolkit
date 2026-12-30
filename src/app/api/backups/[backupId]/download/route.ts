@@ -7,7 +7,8 @@ import { NextResponse } from "next/server";
 import * as tar from "tar";
 
 import { loadAppwriteConfig } from "@/server/appwrite/config";
-import { resolveManagedBackupPath } from "@/server/backups/catalog";
+import { listBackupSummaries, resolveManagedBackupPath } from "@/server/backups/catalog";
+import { buildDownloadFilename } from "@/server/backups/download-name";
 import { isValidSessionToken, sessionCookieName } from "@/server/auth/session";
 import { validateCsrfToken, getCsrfTokenFromRequest } from "@/server/auth/csrf";
 import { isSessionRateLimited, recordSessionRequest } from "@/server/auth/rate-limit";
@@ -28,7 +29,10 @@ type RouteContext = {
  * Verifica que el directorio del backup exista en disco (antes de residir
  * la response) y crea un stream de datos comprimidos con gzip. El stream tar
  * tiene handler de error propio (log + destroy) para que un fallo de I/O no
- * tumbe el proceso. El archivo se descarga con el nombre `{backupId}.tar.gz`.
+ * tumbe el proceso. El archivo se descarga con un nombre amable
+ * `{proyecto}_{YYYY-MM-DD_HH-mm}.tar.gz` (Fase 1.5); si el nombre no se
+ * resuelve, fallback al comportamiento histórico `{backupId}.tar.gz`. El
+ * backupId en disco no cambia.
  *
  * @param request - Request HTTP. El body no se usa; el backupId se obtiene de la URL.
  * @param context - Contexto de ruta con `params.backupId` (identificador del backup).
@@ -79,6 +83,17 @@ export async function POST(request: Request, context: RouteContext) {
     return NextResponse.json({ error: "Backup not found" }, { status: 404 });
   }
 
+  // Nombre amable de descarga (Fase 1.5): el summary del catálogo ya resuelve
+  // projectName (manifest ?? registro). Si el manifest fuera ilegible el summary
+  // no existe y buildDownloadFilename cae al fallback `{backupId}.tar.gz`.
+  const summaries = await listBackupSummaries(config.BACKUP_OUTPUT_DIR);
+  const summary = summaries.find((candidate) => candidate.backupId === backupId);
+  const filename = buildDownloadFilename({
+    projectName: summary?.projectName ?? null,
+    exportedAt: summary?.exportedAt ?? summary?.finishedAt,
+    backupId,
+  });
+
   const passthrough = new PassThrough();
 
   // tar >= 8 devuelve un ReadableStream web (sin .pipe/.on); Readable.fromWeb
@@ -120,7 +135,7 @@ export async function POST(request: Request, context: RouteContext) {
   return new Response(passthrough as unknown as ReadableStream, {
     headers: {
       "Content-Type": "application/gzip",
-      "Content-Disposition": `attachment; filename="${backupId}.tar.gz"`,
+      "Content-Disposition": `attachment; filename="${filename}"`,
       "Cache-Control": "no-store",
     },
   });

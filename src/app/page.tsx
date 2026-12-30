@@ -15,6 +15,8 @@ import { ImportPanel } from "@/components/import-panel";
 import { ProjectsPanel } from "@/components/projects-panel";
 import { SchedulesPanel } from "@/components/schedules-panel";
 import { BackupWarnings } from "@/components/backup-warnings";
+import { ProjectFilterBar } from "@/components/project-filter-bar";
+import type { ProjectFilterOption } from "@/components/project-filter-bar";
 import { PasswordInput } from "./password-input";
 import { CsrfTokenInput } from "./csrf-token";
 import { BatchDeleteBar } from "./batch-delete-bar";
@@ -614,7 +616,10 @@ function LatestBackupCard({ backup, csrfToken }: { backup: BackupSummary | undef
   return (
     <div className="rounded-[2rem] border border-white/10 bg-white/[0.06] p-6">
       <p className="text-sm font-semibold tracking-[0.24em] text-emerald-200 uppercase">Ultimo backup</p>
-      <h2 className="mt-3 break-all text-2xl font-black text-white">{backup.backupId}</h2>
+      <div className="mt-3 flex flex-wrap items-center gap-2">
+        <ProjectPill name={projectDisplayName(backup)} />
+        <h2 className="min-w-0 break-all font-mono text-xs font-normal text-slate-400">{backup.backupId}</h2>
+      </div>
       <p className="mt-2 text-sm text-slate-400">{formatDate(backup.exportedAt)}</p>
 
       <div className="mt-6 grid gap-3 sm:grid-cols-2">
@@ -672,8 +677,63 @@ function LatestBackupCard({ backup, csrfToken }: { backup: BackupSummary | undef
   );
 }
 
+/**
+ * Vista local del contrato de Fase 1.5: el backend agrega `projectName`
+ * opcional a cada resumen (resuelto vía registro también para backups
+ * viejos). Se define aquí para compilar aunque el tipo de `catalog.ts`
+ * todavía no lo incluya; el fallback visible es el projectId truncado.
+ */
+type BackupWithProject = BackupSummary & { projectName?: string };
+
+/** projectId truncado como identidad legible cuando el backup no trae nombre resuelto. */
+function truncateProjectId(projectId: string): string {
+  return projectId.length > 8 ? `${projectId.slice(0, 8)}…` : projectId;
+}
+
+/** Nombre visible del proyecto de un backup: `projectName` si existe; si no, projectId truncado. */
+function projectDisplayName(backup: BackupSummary): string {
+  const view: BackupWithProject = backup;
+  const name = view.projectName;
+  if (typeof name === "string" && name.trim().length > 0) {
+    return name.trim();
+  }
+  return truncateProjectId(backup.projectId);
+}
+
+/** Proyectos distintos del catálogo (orden de aparición), con la cantidad de backups por proyecto. */
+function distinctProjects(backups: BackupSummary[]): ProjectFilterOption[] {
+  const projects = new Map<string, ProjectFilterOption>();
+  for (const backup of backups) {
+    const existing = projects.get(backup.projectId);
+    if (existing === undefined) {
+      projects.set(backup.projectId, {
+        key: backup.projectId,
+        label: projectDisplayName(backup),
+        count: 1,
+      });
+    } else {
+      existing.count += 1;
+    }
+  }
+  return Array.from(projects.values());
+}
+
+/** Pill de identidad de proyecto: nombre legible con acento ámbar (proyectos = ámbar en el AppBar). */
+function ProjectPill({ name }: { name: string }) {
+  return (
+    <span
+      title={name}
+      className="inline-flex max-w-full min-w-0 items-center truncate rounded-full border border-amber-300/30 bg-amber-300/10 px-2.5 py-1 text-xs font-bold text-amber-200"
+    >
+      {name}
+    </span>
+  );
+}
+
 /** Lista historial de backups con acciones de descargar, validar y eliminar por cada uno. */
 function BackupHistory({ backups, csrfToken }: { backups: BackupSummary[]; csrfToken?: string | null | undefined }) {
+  const projects = distinctProjects(backups);
+
   return (
     <div className="rounded-[2rem] border border-white/10 bg-slate-950/50 p-6">
       <div className="flex items-center justify-between gap-4">
@@ -688,12 +748,20 @@ function BackupHistory({ backups, csrfToken }: { backups: BackupSummary[]; csrfT
         <BatchDeleteBar csrfToken={csrfToken} listContainerId="backup-history-list" confirmAction={deleteBatchConfirmAction} />
       ) : null}
 
+      {projects.length >= 2 ? (
+        <div className="mt-4">
+          <ProjectFilterBar projects={projects} listContainerId="backup-history-list" />
+        </div>
+      ) : null}
+
       <div id="backup-history-list" className="mt-6 max-h-[34rem] space-y-3 overflow-auto pr-1">
         {backups.map((backup) => {
           const overallStatus = deriveOverallStatus(backup.moduleStatus);
           return (
           <div
             key={backup.backupId}
+            data-backup-row
+            data-project-key={backup.projectId}
             className={`rounded-2xl border p-4 ${overallStatus === "failed" ? "border-red-300/30 bg-red-400/[0.06]" : "border-white/10 bg-white/[0.04]"}`}
           >
             <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
@@ -703,15 +771,18 @@ function BackupHistory({ backups, csrfToken }: { backups: BackupSummary[]; csrfT
                   name="backupIds"
                   value={backup.backupId}
                   form="backup-batch-form"
-                  aria-label={`Seleccionar backup ${backup.backupId}`}
+                  aria-label={`Seleccionar backup ${projectDisplayName(backup)} ${formatDate(backup.exportedAt)}`}
                   className="mt-1 size-4 shrink-0 accent-emerald-300"
                 />
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-2">
-                    <p className="break-all font-mono text-xs text-slate-300">{backup.backupId}</p>
+                    <ProjectPill name={projectDisplayName(backup)} />
                     <BackupStatusBadge status={overallStatus} />
                   </div>
-                  <p className="mt-1 text-xs text-slate-500">{formatDate(backup.exportedAt)}</p>
+                  <div className="mt-1.5 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                    <p className="text-xs text-slate-500">{formatDate(backup.exportedAt)}</p>
+                    <p className="min-w-0 break-all font-mono text-[10px] text-slate-500/80">{backup.backupId}</p>
+                  </div>
                 </div>
               </div>
               <div className="flex items-center gap-2">

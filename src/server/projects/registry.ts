@@ -4,7 +4,9 @@
  * Parsea de forma PEREZA (lazy, con caché de proceso) las variables de
  * entorno numeradas `PROJECT_NN_{NAME,ENDPOINT,ID,API_KEY}` (NN = 01..24)
  * más la configuración legacy `APPWRITE_ENDPOINT`/`APPWRITE_PROJECT_ID`/
- * `APPWRITE_API_KEY` como proyecto "default" (retrocompatibilidad).
+ * `APPWRITE_API_KEY` como proyecto "default" (retrocompatibilidad). El
+ * nombre del perfil legacy puede personalizarse con la env OPCIONAL
+ * `APPWRITE_PROJECT_NAME` (si falta o está vacía → "Default (env)").
  *
  * Fail-closed: un grupo numerado incompleto (falta NAME, ENDPOINT, ID o
  * API_KEY), un NN fuera de 01..24 o una configuración legacy parcial
@@ -30,7 +32,8 @@ const MAX_PROJECT_NUMBER = 24;
 
 /** Id del proyecto legacy derivado de APPWRITE_* (retrocompatible). */
 const DEFAULT_PROJECT_ID = "default";
-const DEFAULT_PROJECT_NAME = "Default (env)";
+/** Nombre por defecto del perfil legacy; `APPWRITE_PROJECT_NAME` (opcional) lo sobrescribe. */
+const FALLBACK_PROJECT_NAME = "Default (env)";
 
 /**
  * Error de configuración del registro de proyectos. Se lanza en vez de
@@ -97,6 +100,10 @@ function collectLegacy(issues: string[]): ProjectProfile | null {
   const endpoint = process.env.APPWRITE_ENDPOINT;
   const projectId = process.env.APPWRITE_PROJECT_ID;
   const apiKey = process.env.APPWRITE_API_KEY;
+  // Nombre legible opcional del perfil legacy (Fase 1.5): si falta o está
+  // vacía, se conserva el nombre histórico "Default (env)".
+  const projectNameRaw = process.env.APPWRITE_PROJECT_NAME;
+  const projectName = projectNameRaw !== undefined && projectNameRaw.length > 0 ? projectNameRaw : FALLBACK_PROJECT_NAME;
   const present = [endpoint, projectId, apiKey].filter((value) => value !== undefined && value.length > 0);
 
   if (present.length === 0) return null;
@@ -112,7 +119,7 @@ function collectLegacy(issues: string[]): ProjectProfile | null {
 
   return {
     id: DEFAULT_PROJECT_ID,
-    name: DEFAULT_PROJECT_NAME,
+    name: projectName,
     endpoint: endpoint ?? "",
     projectId: projectId ?? "",
     apiKey: apiKey ?? "",
@@ -168,6 +175,22 @@ export function getProjects(): ProjectProfile[] {
  */
 export function getProject(id: string): ProjectProfile | null {
   return getProjects().find((project) => project.id === id) ?? null;
+}
+
+/**
+ * Resuelve el nombre legible de un proyecto a partir de su endpoint y su
+ * projectId (match EXACTO de ambos contra el registro).
+ *
+ * Lo usan el orquestador de export (para estampan `projectName` en el
+ * manifest) y el catálogo de backups (para dar nombre amable a los backups
+ * viejos que no traen el campo).
+ *
+ * @param endpoint - Endpoint del servidor Appwrite (tal cual figure en el manifest/config).
+ * @param projectId - Id del proyecto Appwrite (tal cual figure en el manifest/config).
+ * @returns El nombre del proyecto registrado, o `null` si nadie coincide.
+ */
+export function resolveProjectName(endpoint: string, projectId: string): string | null {
+  return getProjects().find((project) => project.endpoint === endpoint && project.projectId === projectId)?.name ?? null;
 }
 
 /**

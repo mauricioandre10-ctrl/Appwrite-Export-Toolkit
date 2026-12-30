@@ -4,6 +4,7 @@ import path from "node:path";
 import { logger } from "../utils/logger";
 import { isManifest } from "../manifest/manifest-shape";
 import { isSafeBackupId } from "../backup/paths";
+import { resolveProjectName } from "../projects/registry";
 import type { BackupCounts, BackupManifest } from "../types/backup";
 
 /** Resumen completo de un backup exportado, incluyendo metadatos, estado de los módulos y logs recientes. */
@@ -14,6 +15,12 @@ export type BackupSummary = {
   /** Timestamp de finalización del export (si el manifest lo incluye). */
   finishedAt?: string;
   projectId: string;
+  /**
+   * Nombre legible del proyecto (Fase 1.5): el del manifest si lo trae; si no,
+   * resuelto vía el registro de proyectos (endpoint + projectId). `undefined`
+   * cuando nadie coincide — la UI decide el fallback (p. ej. projectId truncado).
+   */
+  projectName?: string;
   modules: string[];
   counts: BackupCounts;
   warnings: number;
@@ -86,6 +93,13 @@ export async function listBackupSummaries(outputDir: string): Promise<BackupSumm
         summary.finishedAt = manifest.finishedAt;
       }
 
+      // Nombre legible (Fase 1.5): primero el del manifest; si el backup es
+      // viejo y no lo trae, se intenta resolver vía registro (endpoint+projectId).
+      const projectName = resolveSummaryProjectName(manifest);
+      if (projectName !== null) {
+        summary.projectName = projectName;
+      }
+
       return summary;
     }),
   );
@@ -98,6 +112,27 @@ export async function listBackupSummaries(outputDir: string): Promise<BackupSumm
 /** Clave de ordenación: fin del export si existe, si no inicio del export. */
 function sortKey(summary: BackupSummary): string {
   return summary.finishedAt ?? summary.exportedAt;
+}
+
+/**
+ * Resuelve el nombre legible del proyecto de un manifest: el propio del
+ * manifest si está presente y no vacío; si no, búsqueda exacta
+ * endpoint+projectId en el registro de proyectos. `null` si nadie coincide
+ * (la UI decide el fallback). Un registro mal configurado no debe tumbar el
+ * catálogo: ante el error se degrada a `null`.
+ */
+function resolveSummaryProjectName(manifest: BackupManifest): string | null {
+  if (manifest.projectName !== undefined && manifest.projectName.length > 0) {
+    return manifest.projectName;
+  }
+
+  try {
+    return resolveProjectName(manifest.endpoint, manifest.projectId);
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : "Unknown error";
+    logger.warn({ reason }, "No se pudo resolver el nombre del proyecto en el catálogo; se omite el campo");
+    return null;
+  }
 }
 
 /**

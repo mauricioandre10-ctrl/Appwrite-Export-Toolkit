@@ -8,6 +8,7 @@ import { collectFileChecksums } from "../backup/checksum-service";
 import { createBackupId, resolveBackupRoot } from "../backup/paths";
 import type { ExportModule } from "../backup/paths";
 import { pruneRetainedBackups } from "../backups/retention";
+import { resolveProjectName } from "../projects/registry";
 import { logger } from "../utils/logger";
 import { createInitialManifest, finalizeManifest } from "../manifest/manifest-service";
 import type { BackupCounts, BackupModule } from "../types/backup";
@@ -168,11 +169,22 @@ export async function exportBackup(input: {
 
   const modules = resolveModules(input.selection);
   const results: ModuleExportResult[] = [];
+  // Nombre legible del proyecto (Fase 1.5): match exacto endpoint+projectId
+  // contra el registro. Si no resuelve (o el registro está mal configurado),
+  // el manifest queda sin `projectName` — es cosmético y no debe tumbar el export.
+  let projectName: string | null = null;
+  try {
+    projectName = resolveProjectName(input.config.APPWRITE_ENDPOINT, input.config.APPWRITE_PROJECT_ID);
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : "Unknown error";
+    logger.warn({ reason }, "No se pudo resolver el nombre del proyecto para el manifest; se omite el campo");
+  }
   const manifest = createInitialManifest({
     formatVersion: input.config.BACKUP_FORMAT_VERSION,
     endpoint: input.config.APPWRITE_ENDPOINT,
     projectId: input.config.APPWRITE_PROJECT_ID,
     appwriteVersion: "1.8.x",
+    ...(projectName !== null ? { projectName } : {}),
   });
 
   await writer.writeJson("project.json", {
