@@ -18,7 +18,7 @@ import { SchedulesPanel } from "@/components/schedules-panel";
 import { BackupWarnings } from "@/components/backup-warnings";
 import { ProjectFilterBar } from "@/components/project-filter-bar";
 import type { ProjectFilterOption } from "@/components/project-filter-bar";
-import { ProjectPill } from "@/components/project-pill";
+import { ProjectPill, SqlKindPill } from "@/components/project-pill";
 import { PasswordInput } from "./password-input";
 import { CsrfTokenInput } from "./csrf-token";
 import { BatchDeleteBar } from "./batch-delete-bar";
@@ -719,15 +719,6 @@ type SqlBackupView = BackupSummary & { kind?: "appwrite" | "sql" };
 /** Un backup del catálogo es de tipo SQL cuando `kind === "sql"`. */
 function isSqlBackup(backup: BackupSummary): boolean {
   return (backup as SqlBackupView).kind === "sql";
-}
-
-/** Pill cian "SQL" para backups SQL del catálogo (mismo estilo que ProjectPill). */
-function SqlKindPill() {
-  return (
-    <span className="inline-flex shrink-0 items-center rounded-full border border-cyan-300/30 bg-cyan-300/10 px-2.5 py-1 text-xs font-bold text-cyan-200">
-      SQL
-    </span>
-  );
 }
 
 /** projectId truncado como identidad legible cuando el backup no trae nombre resuelto. */

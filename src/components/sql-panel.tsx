@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 
 import type { BackupSummary } from "@/server/backups/catalog";
@@ -9,32 +9,7 @@ import { BatchProgress, getPhaseInfo, type BatchRow } from "@/components/batch-p
 import { ConnectionBadge, type ConnectionState } from "@/components/connection-status";
 import { IdentityChip, type IdentityStatus } from "@/components/identity-chip";
 import { openJobStream } from "@/components/job-stream";
-
-/**
- * Contrato FIJO de Fase 3 (backend en paralelo): tipos locales tolerantes,
- * nunca `any`. El backend puede evolucionar sin romper este panel.
- */
-type SqlSourceType = "mysql" | "postgres" | "sqlite";
-
-type SqlSource = {
-  id: string;
-  name: string;
-  type: SqlSourceType;
-  host?: string;
-  port?: number;
-  databases?: string[];
-  path?: string;
-  passwordLength?: number;
-};
-
-type SourcesResponse = {
-  sources: SqlSource[];
-};
-
-type RegistryError = {
-  message: string;
-  issues: string[];
-};
+import { useSqlSources, type SqlSource, type SqlSourceType } from "@/components/use-sql-sources";
 
 /** Backup del catálogo con `kind` opcional (Fase 3): ausente = appwrite. */
 type SqlBackup = BackupSummary & { kind?: "appwrite" | "sql" };
@@ -241,9 +216,7 @@ function SkeletonCard() {
  */
 export function SqlPanel({ backups }: { backups: BackupSummary[] }) {
   const router = useRouter();
-  const [sources, setSources] = useState<SqlSource[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [registryError, setRegistryError] = useState<RegistryError | null>(null);
+  const { sources, loading, error: registryError, reload: loadSources } = useSqlSources();
   const [connections, setConnections] = useState<Record<string, ConnectionState>>({});
 
   // null = el usuario todavía no tocó la selección: valen "todas las fuentes".
@@ -282,48 +255,6 @@ export function SqlPanel({ backups }: { backups: BackupSummary[] }) {
       restoreCloseRef.current?.();
     };
   }, []);
-
-  const loadSources = useCallback(async () => {
-    setLoading(true);
-    setRegistryError(null);
-    try {
-      const res = await fetch("/api/sql-sources", { credentials: "same-origin", cache: "no-store" });
-
-      if (res.status === 503) {
-        let message = "El registro SQL no está disponible.";
-        let issues: string[] = [];
-        try {
-          const body = (await res.json()) as { error?: unknown; issues?: unknown };
-          if (typeof body.error === "string") message = body.error;
-          if (Array.isArray(body.issues)) {
-            issues = body.issues.filter((issue): issue is string => typeof issue === "string");
-          }
-        } catch {
-          // Body ilegible: se conserva el mensaje por defecto.
-        }
-        setRegistryError({ message, issues });
-        return;
-      }
-
-      if (!res.ok) {
-        throw new Error(await toFriendlyApiError(res, "No se pudo cargar el registro SQL."));
-      }
-
-      const data = (await res.json()) as SourcesResponse;
-      setSources(Array.isArray(data.sources) ? data.sources : []);
-    } catch (err) {
-      setRegistryError({
-        message: err instanceof Error ? err.message : "No se pudo cargar el registro SQL.",
-        issues: [],
-      });
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    void loadSources();
-  }, [loadSources]);
 
   async function testConnection(source: SqlSource) {
     setConnections((prev) => ({ ...prev, [source.id]: { kind: "testing" } }));

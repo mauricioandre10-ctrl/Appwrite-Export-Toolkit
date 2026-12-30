@@ -20,6 +20,17 @@ export const scheduleRunTriggerSchema = z.enum(["manual", "scheduled"]);
 /** Tipo de activación que disparó la ejecución: manual o por cron programado. */
 export type ScheduleRunTrigger = z.infer<typeof scheduleRunTriggerSchema>;
 
+/**
+ * Esquema Zod para el tipo de schedule (TRINITY Fase 4).
+ * "appwrite" = backups del registro Appwrite (comportamiento histórico);
+ * "sql" = backup de una fuente del registro SQL (SQL_NN_*, dirigida por
+ * `sourceId`). AUSENTE = "appwrite" exactamente: los archivos de schedule
+ * previos a la Fase 4 siguen parseando y ejecutándose igual que siempre.
+ */
+export const scheduleKindSchema = z.enum(["appwrite", "sql"]);
+/** Tipo de schedule: Appwrite (histórico) o SQL (TRINITY Fase 4). */
+export type ScheduleKind = z.infer<typeof scheduleKindSchema>;
+
 /** Cantidad máxima de proyectos que puede dirigirse desde un solo schedule. */
 export const MAX_PROJECT_IDS = 24;
 
@@ -74,6 +85,11 @@ export const scheduleSchema = z.object({
   // legacy exacto) y espaciado entre proyectos del mismo tick.
   projectIds: z.array(z.string().min(1)).max(MAX_PROJECT_IDS).optional(),
   staggerSeconds: z.number().int().min(0).max(300).optional(),
+  // TRINITY Fase 4: tipo de schedule y fuente SQL dirigida. Ausentes =
+  // "appwrite" (comportamiento idéntico al de hoy). Con kind "sql" los campos
+  // module/target/projectIds/staggerSeconds se IGNORAN: solo se usa sourceId.
+  kind: scheduleKindSchema.optional(),
+  sourceId: z.string().min(1).optional(),
 });
 /** Un backup programado completo con su configuración, estado y historial de ejecuciones. */
 export type Schedule = z.infer<typeof scheduleSchema>;
@@ -88,6 +104,11 @@ export const scheduleInputSchema = z.object({
   enabled: z.boolean().default(true),
   projectIds: z.array(z.string().min(1)).max(MAX_PROJECT_IDS).optional(),
   staggerSeconds: z.number().int().min(0).max(300).optional(),
+  // TRINITY Fase 4: kind "sql" exige sourceId (validado en la ruta contra el
+  // registro SQL); module/target/projectIds/staggerSeconds se aceptan pero se
+  // IGNORAN con kind "sql". Ausente/"appwrite" = comportamiento de hoy.
+  kind: scheduleKindSchema.optional(),
+  sourceId: z.string().min(1).optional(),
 });
 /** Datos de entrada para crear un nuevo backup programado. */
 export type ScheduleInput = z.infer<typeof scheduleInputSchema>;
@@ -103,6 +124,11 @@ export const schedulePatchSchema = z
     enabled: z.boolean().optional(),
     projectIds: z.array(z.string().min(1)).max(MAX_PROJECT_IDS).optional(),
     staggerSeconds: z.number().int().min(0).max(300).optional(),
+    // TRINITY Fase 4: kind "sql" exige una fuente (del patch o la ya existente
+    // en el schedule); module/target/projectIds/staggerSeconds se IGNORAN con
+    // kind "sql". "appwrite" explícito equivale a ausente.
+    kind: scheduleKindSchema.optional(),
+    sourceId: z.string().min(1).optional(),
   })
   .strict();
 /** Campos actualizables de un backup programado (todos opcionales). */
@@ -128,7 +154,17 @@ export type ScheduleSummary = Pick<
   | "lastRunJobId"
   | "projectIds"
   | "staggerSeconds"
->;
+  // TRINITY Fase 4: tipo de schedule y fuente SQL dirigida.
+  | "kind"
+  | "sourceId"
+> & {
+  /**
+   * TRINITY Fase 4: nombre legible de la fuente SQL del schedule, resuelto
+   * ENRICHENDO en GET /api/schedules (el storage NO importa el registro SQL).
+   * `undefined` si el schedule no es sql o la fuente ya no existe.
+   */
+  sourceName?: string | undefined;
+};
 
 /** Cantidad máxima de registros de ejecución que se conservan en el historial de un schedule. */
 export const HISTORY_LIMIT = 20;

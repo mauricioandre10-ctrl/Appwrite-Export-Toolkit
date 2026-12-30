@@ -39,7 +39,8 @@ export type RunOptions = {
    * Si se proporciona, el runner no asignará un nuevo jobId; usará este y saltará
    * la escritura inicial del placeholder en el historial (el caller ya lo escribió).
    * Útil cuando el caller quiere mostrar el jobId al cliente inmediatamente antes de que inicie la ejecución.
-   * NO se usa en el modo multi-proyecto (cada proyecto tiene su propio job).
+   * NO se usa en el modo multi-proyecto (cada proyecto tiene su propio job) ni
+   * en el modo SQL (TRINITY Fase 4: el runner crea su propio job por tick).
    */
   preAllocatedJobId?: string;
   /**
@@ -143,6 +144,18 @@ function defaultSleep(ms: number): Promise<void> {
  */
 export function isMultiProjectSchedule(schedule: Pick<Schedule, "target" | "projectIds">): boolean {
   return schedule.target === "source" && (schedule.projectIds?.length ?? 0) > 0;
+}
+
+/**
+ * TRINITY Fase 4: indica si un schedule está dirigido a una fuente SQL
+ * (`kind: "sql"`). Ausente o "appwrite" = comportamiento histórico exacto
+ * (legacy o multi según projectIds). El dispatch de {@link runScheduledExport}
+ * chequea esto ANTES que el modo multi: un schedule sql podría traer
+ * projectIds del form (se aceptan pero se ignoran) y jamás debe caer en la
+ * ruta multi-proyecto.
+ */
+export function isSqlSchedule(schedule: Pick<Schedule, "kind">): boolean {
+  return schedule.kind === "sql";
 }
 
 /** Extrae `backupId` de un resultado de export desde `unknown` (narrowing defensivo). */
@@ -330,6 +343,123 @@ async function runMultiProjectExport(
 }
 
 /**
+ * TRINITY Fase 4: ejecuta un schedule de tipo SQL (`kind: "sql"`).
+ *
+ * UN job por tick con `sourceRef: sourceId` + `module: "sql"` — el mismo
+ * contrato de job que crean POST /api/sql-export y el batch SQL, así que el
+ * dispatch de `runJobExecution` (job-streamer) lo redirige a la ruta SQL
+ * (`runSqlExportExecution`) sin cambios en el job-streamer.
+ *
+ * Patrón (igual que la ruta legacy, con la ejecución vía runJobExecution del
+ * modo multi): placeholder run → job → runJobExecution → appendRun final, con
+ * `setCurrentJob` ANTES de ejecutar (la card observa el progreso del tick).
+ * Un job fallido produce un run "failed" con su `errorMessage` (leído del
+ * archivo del job, donde completeJob ya escribió el estado terminal).
+ *
+ * Con kind "sql" los campos module/target/projectIds/staggerSeconds del
+ * schedule se IGNORAN: la fuente viene solo de `sourceId` (documentado también
+ * en types.ts y en las rutas de schedules). `options.preAllocatedJobId` y
+ * `options.sleep` también se ignoran: el job del tick lo crea este runner
+ * (POST /api/schedules/[id]/run no pre-asigna jobId para schedules sql, igual
+ * que en el modo multi-proyecto).
+ */
+async function runSqlScheduledExport(
+  effective: Schedule,
+  trigger: ScheduleRunTrigger,
+): Promise<ScheduleRunResult> {
+  const sourceId = effective.sourceId;
+  const startedAt = new Date();
+
+  // Defensa fail-closed: el API garantiza sourceId para kind "sql" (400 si
+  // falta), pero un archivo editado a mano podría llegar incompleto. En ese
+  // caso el run se marca failed SIN crear job: un job sin sourceRef caería en
+  // la ruta Appwrite (exportar el proyecto equivocado) y eso nunca puede pasar.
+  if (sourceId === undefined) {
+    const errorMessage = "Schedule SQL sin fuente: falta sourceId";
+    appendRun(effective.id, buildFinalRun(startedAt, new Date(), trigger, "failed", "", errorMessage));
+    logger.error(
+      { id: effective.id, name: effective.name, trigger, err: errorMessage },
+      "SQL schedule run failed",
+    );
+    return { success: false, jobId: "", trigger, errorMessage };
+  }
+
+  const jobId = await createJobId("export");
+  const placeholder = buildPlaceholderRun(startedAt, trigger, jobId);
+
+  // La card observa el progreso del tick: setCurrentJob apunta al job ANTES
+  // de ejecutar (mismo patrón que la ruta legacy y el modo multi).
+  setCurrentJob(effective.id, jobId);
+  const created = await createJob(jobId, "export");
+  // module "sql" + sourceRef: redirigen el dispatch de runJobExecution a la
+  // ruta SQL (mismo contrato que POST /api/sql-export). El job nace "pending"
+  // a propósito: runJobExecution solo ejecuta jobs pending y él mismo los pasa
+  // a "running" (evita doble ejecución).
+  await updateJob(jobId, {
+    module: "sql",
+    sourceRef: sourceId,
+    detail: `${trigger === "manual" ? "Manual run" : "Scheduled run"} de "${effective.name}" — fuente SQL ${sourceId}`,
+  });
+  appendRun(effective.id, placeholder);
+
+  logger.info(
+    { id: effective.id, name: effective.name, sourceId, trigger },
+    "Running scheduled SQL export",
+  );
+
+  try {
+    const job: JobProgress = { ...created, module: "sql", sourceRef: sourceId };
+    try {
+      await runJobExecution(job);
+    } catch {
+      // runJobExecution ya escribió el estado terminal en el archivo del job
+      // (completeJob); el error se lee de ahí al armar la entrada final.
+    }
+
+    const finished = await getJob(jobId);
+    const exportFailed = readExportStatus(finished?.result) === "failed";
+    const ok = finished?.status === "completed" && !exportFailed;
+    const finishedAt = new Date();
+    const durationMs = finishedAt.getTime() - startedAt.getTime();
+    const errorMessage = ok ? undefined : finished?.error ?? "SQL export failed";
+
+    const finalRun = buildFinalRun(
+      startedAt,
+      finishedAt,
+      trigger,
+      ok ? "success" : "failed",
+      jobId,
+      errorMessage,
+    );
+    appendRun(effective.id, finalRun);
+
+    if (ok) {
+      logger.info(
+        { id: effective.id, name: effective.name, sourceId, status: "success", durationMs, jobId, trigger },
+        "SQL schedule run finished",
+      );
+    } else {
+      logger.error(
+        { id: effective.id, name: effective.name, sourceId, status: "failed", durationMs, jobId, trigger, err: errorMessage },
+        "SQL schedule run failed",
+      );
+    }
+
+    const result: ScheduleRunResult = { success: ok, jobId, trigger };
+    if (errorMessage !== undefined) {
+      result.errorMessage = errorMessage;
+    }
+    return result;
+  } finally {
+    clearCurrentJob(effective.id);
+    // A18: acotar el crecimiento de .jobs/ al final de cada run.
+    void cleanupOldJobs().catch((err: unknown) => {
+      logger.warn({ err: err instanceof Error ? err.message : String(err) }, "cleanupOldJobs failed");
+    });
+  }
+}
+
+/**
  * Ejecuta un export programado o manual de Appwrite.
  * Maneja todo el ciclo de vida: creación del job, exportación, registro en historial y limpieza.
  *
@@ -346,6 +476,13 @@ export async function runScheduledExport(
   // Re-read the schedule in case it was edited between trigger and execution.
   const current = getSchedule(schedule.id);
   const effective: Schedule = current ?? schedule;
+
+  // TRINITY Fase 4: dispatch por kind. kind "sql" va a la ruta SQL (un job
+  // por tick con sourceRef + module "sql"); se chequea ANTES del modo multi
+  // porque un schedule sql podría traer projectIds (se ignoran).
+  if (isSqlSchedule(effective)) {
+    return runSqlScheduledExport(effective, trigger);
+  }
 
   // TRINITY Fase 2: modo multi-proyecto SOLO para destino "source" con
   // projectIds no vacío; cualquier otro caso sigue la ruta legacy intacta.

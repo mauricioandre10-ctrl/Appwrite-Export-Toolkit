@@ -126,3 +126,71 @@ describe("schedules/types (Fase 2)", () => {
     expect(badPatch.success).toBe(false);
   });
 });
+
+describe("schedules/types (Fase 4: kind/sourceId)", () => {
+  it("schedules viejos SIN kind parsean y quedan sin kind/sourceId (= appwrite implícito)", () => {
+    const parsed = scheduleSchema.safeParse(legacyScheduleObject());
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    expect(parsed.data.kind).toBeUndefined();
+    expect(parsed.data.sourceId).toBeUndefined();
+  });
+
+  it("kind sql + sourceId parsean en schedule, input y patch", () => {
+    const schedule = scheduleSchema.safeParse({ ...legacyScheduleObject(), kind: "sql", sourceId: "01" });
+    expect(schedule.success).toBe(true);
+    if (schedule.success) {
+      expect(schedule.data.kind).toBe("sql");
+      expect(schedule.data.sourceId).toBe("01");
+    }
+
+    const input = scheduleInputSchema.safeParse({
+      name: "neo-mysql nightly",
+      cronExpression: "0 4 * * *",
+      timezone: "UTC",
+      kind: "sql",
+      sourceId: "02",
+    });
+    expect(input.success).toBe(true);
+    if (input.success) {
+      expect(input.data.kind).toBe("sql");
+      expect(input.data.sourceId).toBe("02");
+    }
+
+    const patch = schedulePatchSchema.safeParse({ kind: "sql", sourceId: "01" });
+    expect(patch.success).toBe(true);
+    if (patch.success) {
+      expect(patch.data.kind).toBe("sql");
+      expect(patch.data.sourceId).toBe("01");
+    }
+  });
+
+  it("kind \"appwrite\" explícito parsea (equivalente a ausente)", () => {
+    const parsed = scheduleSchema.safeParse({ ...legacyScheduleObject(), kind: "appwrite" });
+    expect(parsed.success).toBe(true);
+    if (parsed.success) {
+      expect(parsed.data.kind).toBe("appwrite");
+    }
+  });
+
+  it.each(["oracle", "SQL", "", null])("rechaza kind inválido: %s", (kind) => {
+    const parsed = scheduleSchema.safeParse({ ...legacyScheduleObject(), kind });
+    expect(parsed.success).toBe(false);
+  });
+
+  it("rechaza sourceId vacío y kind sql sin sourceId en el schema de entrada", () => {
+    // El schema de entrada acepta kind sql SIN sourceId (la exigencia se
+    // valida en la ruta con el mensaje del contrato); lo que sí rechaza el
+    // schema es un sourceId vacío.
+    const emptySource = scheduleSchema.safeParse({ ...legacyScheduleObject(), kind: "sql", sourceId: "" });
+    expect(emptySource.success).toBe(false);
+
+    const kindWithoutSource = scheduleInputSchema.safeParse({
+      name: "sql",
+      cronExpression: "0 4 * * *",
+      timezone: "UTC",
+      kind: "sql",
+    });
+    expect(kindWithoutSource.success).toBe(true);
+  });
+});

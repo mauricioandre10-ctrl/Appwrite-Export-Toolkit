@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useState } from "react";
 
-import { ProjectPill } from "./project-pill";
+import { ProjectPill, SqlKindPill } from "./project-pill";
 import { ScheduleStatusBadge } from "./schedule-status-badge";
 import { TriggerBadge } from "./trigger-badge";
 
@@ -34,6 +34,12 @@ export type ScheduleViewModel = {
   projectIds?: string[] | undefined;
   /** Intervalo entre respaldos de proyectos (segundos); solo con ≥2 proyectos. */
   staggerSeconds?: number | undefined;
+  /** Tipo de schedule (Fase 4 / TRINITY): ausente = "appwrite" (legacy). */
+  kind?: "appwrite" | "sql" | undefined;
+  /** Fuente SQL asociada; solo con kind "sql". */
+  sourceId?: string | undefined;
+  /** Nombre legible de la fuente SQL, resuelto por el server en el GET (Fase 4). */
+  sourceName?: string | undefined;
   lastRunAt?: string | undefined;
   lastRunStatus?: string | undefined;
   lastRunTrigger?: string | undefined;
@@ -265,6 +271,9 @@ function LiveProgressReader({
 /** Tarjeta visual de un schedule con toggle, acciones, progreso en vivo y historial de ejecuciones. */
 export function ScheduleCard({ schedule, onToggle, onEdit, onDelete, onRun, busy, toggling }: Props) {
   const mod = MODULE_LABELS[schedule.module] ?? { label: schedule.module, emoji: "📦" };
+  // Schedules SQL (Fase 4): sin módulo/target; la card muestra la fuente.
+  // `kind` ausente (backend viejo) = appwrite, render intacto.
+  const isSql = schedule.kind === "sql";
   const isRunning = schedule.lastRunStatus === "running";
   const liveJobId = schedule.currentRunJobId;
   const isManual = schedule.lastRunTrigger === "manual";
@@ -317,6 +326,7 @@ export function ScheduleCard({ schedule, onToggle, onEdit, onDelete, onRun, busy
                 name={`${schedule.projectIds.length} proyecto${schedule.projectIds.length === 1 ? "" : "s"}`}
               />
             ) : null}
+            {isSql ? <SqlKindPill /> : null}
             {isRunning ? (
               <span className="inline-flex items-center gap-1.5 rounded-full border border-sky-300/40 bg-sky-300/15 px-2.5 py-1 text-[10px] font-bold text-sky-100">
                 <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-sky-300" />
@@ -361,18 +371,31 @@ export function ScheduleCard({ schedule, onToggle, onEdit, onDelete, onRun, busy
         </label>
       </div>
 
-      <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4">
-        <div className="rounded-xl border border-white/10 bg-slate-950/50 p-3">
-          <p className="text-[10px] font-semibold tracking-wider text-slate-500 uppercase">Módulo</p>
-          <p className="mt-1 text-sm font-bold text-white">
-            <span className="mr-1">{mod.emoji}</span>
-            {mod.label}
-          </p>
-        </div>
-        <div className="rounded-xl border border-white/10 bg-slate-950/50 p-3">
-          <p className="text-[10px] font-semibold tracking-wider text-slate-500 uppercase">Target</p>
-          <p className="mt-1 text-sm font-bold text-white">{schedule.target === "source" ? "Origen" : "Destino"}</p>
-        </div>
+      <div className={`mt-4 grid grid-cols-2 gap-3 ${isSql ? "sm:grid-cols-3" : "sm:grid-cols-4"}`}>
+        {isSql ? (
+          // Schedules SQL: en vez de Módulo/Target se muestra la fuente
+          // (nombre resuelto por el server; fallback al id crudo).
+          <div className="rounded-xl border border-cyan-300/20 bg-slate-950/50 p-3">
+            <p className="text-[10px] font-semibold tracking-wider text-slate-500 uppercase">Fuente</p>
+            <p className="mt-1 truncate text-sm font-bold text-cyan-200" title={schedule.sourceId}>
+              {schedule.sourceName ?? schedule.sourceId ?? "—"}
+            </p>
+          </div>
+        ) : (
+          <>
+            <div className="rounded-xl border border-white/10 bg-slate-950/50 p-3">
+              <p className="text-[10px] font-semibold tracking-wider text-slate-500 uppercase">Módulo</p>
+              <p className="mt-1 text-sm font-bold text-white">
+                <span className="mr-1">{mod.emoji}</span>
+                {mod.label}
+              </p>
+            </div>
+            <div className="rounded-xl border border-white/10 bg-slate-950/50 p-3">
+              <p className="text-[10px] font-semibold tracking-wider text-slate-500 uppercase">Target</p>
+              <p className="mt-1 text-sm font-bold text-white">{schedule.target === "source" ? "Origen" : "Destino"}</p>
+            </div>
+          </>
+        )}
         <div className="rounded-xl border border-white/10 bg-slate-950/50 p-3">
           <p className="text-[10px] font-semibold tracking-wider text-slate-500 uppercase">Última ejecución</p>
           {isRunning ? (

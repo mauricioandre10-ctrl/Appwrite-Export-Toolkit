@@ -100,6 +100,11 @@ function toSummary(schedule: Schedule): ScheduleSummary {
     lastRunJobId: schedule.lastRunJobId,
     projectIds: schedule.projectIds,
     staggerSeconds: schedule.staggerSeconds,
+    // TRINITY Fase 4: el storage serializa kind/sourceId; `sourceName` NO se
+    // resuelve aquí (storage no importa el registro SQL): lo enriquece la
+    // API en GET /api/schedules.
+    kind: schedule.kind,
+    sourceId: schedule.sourceId,
   };
 }
 
@@ -200,6 +205,14 @@ export function createSchedule(input: ScheduleInput): Schedule {
   if (input.staggerSeconds !== undefined) {
     schedule.staggerSeconds = input.staggerSeconds;
   }
+  // TRINITY Fase 4: idem para kind/sourceId (schedules sql); ausentes =
+  // archivo legacy idéntico al de siempre.
+  if (input.kind !== undefined) {
+    schedule.kind = input.kind;
+  }
+  if (input.sourceId !== undefined) {
+    schedule.sourceId = input.sourceId;
+  }
 
   return persistSchedule(schedule);
 }
@@ -233,6 +246,16 @@ export function updateSchedule(id: string, patch: SchedulePatch): Schedule | nul
   }
   if (patch.staggerSeconds !== undefined) {
     next.staggerSeconds = patch.staggerSeconds;
+  }
+  // TRINITY Fase 4: kind/sourceId solo se aplican si vienen en el patch.
+  // Nota: volver a kind "appwrite" NO borra un sourceId previo (el contrato
+  // no define limpieza); un sourceId residual en un schedule appwrite se
+  // ignora en runtime (el runner solo lo lee con kind "sql").
+  if (patch.kind !== undefined) {
+    next.kind = patch.kind;
+  }
+  if (patch.sourceId !== undefined) {
+    next.sourceId = patch.sourceId;
   }
 
   return persistSchedule(next);

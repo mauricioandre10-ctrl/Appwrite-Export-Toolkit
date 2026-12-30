@@ -222,6 +222,84 @@ describe("schedules storage", () => {
     deleteSchedule(created.id);
   });
 
+  // ── TRINITY Fase 4: kind/sourceId ─────────────────────────────────────────
+
+  it("persists kind/sourceId for sql schedules; legacy files stay identical (Fase 4)", async () => {
+    const { resetSchedulesDirCache, createSchedule, getSchedule, listScheduleSummaries } = await import("./storage");
+    resetSchedulesDirCache();
+
+    // Legacy: sin kind/sourceId en el archivo (idéntico a siempre).
+    const legacy = createSchedule({
+      name: "neofit diario",
+      cronExpression: "0 3 * * *",
+      timezone: "UTC",
+      module: "all",
+      target: "source",
+      enabled: true,
+    });
+    const legacyRaw = JSON.parse(readFileSync(path.join(resolveDir(), `${legacy.id}.json`), "utf-8")) as Record<string, unknown>;
+    expect(legacyRaw.kind).toBeUndefined();
+    expect(legacyRaw.sourceId).toBeUndefined();
+
+    // SQL: kind/sourceId viajan en el archivo JSON.
+    const sql = createSchedule({
+      name: "neo-mysql nightly",
+      cronExpression: "0 4 * * *",
+      timezone: "UTC",
+      module: "all",
+      target: "source",
+      enabled: true,
+      kind: "sql",
+      sourceId: "01",
+    });
+    const sqlRaw = JSON.parse(readFileSync(path.join(resolveDir(), `${sql.id}.json`), "utf-8")) as Record<string, unknown>;
+    expect(sqlRaw.kind).toBe("sql");
+    expect(sqlRaw.sourceId).toBe("01");
+
+    const fetchedSql = getSchedule(sql.id);
+    expect(fetchedSql?.kind).toBe("sql");
+    expect(fetchedSql?.sourceId).toBe("01");
+
+    // Summaries: el legacy no lleva kind/sourceId (y sourceName lo enriquece
+    // la API, no el storage); el sql sí lleva kind/sourceId.
+    const summaries = listScheduleSummaries();
+    const legacySummary = summaries.find((summary) => summary.id === legacy.id);
+    expect(legacySummary?.kind).toBeUndefined();
+    expect(legacySummary?.sourceId).toBeUndefined();
+    expect(legacySummary?.sourceName).toBeUndefined();
+    const sqlSummary = summaries.find((summary) => summary.id === sql.id);
+    expect(sqlSummary?.kind).toBe("sql");
+    expect(sqlSummary?.sourceId).toBe("01");
+    expect(sqlSummary?.sourceName).toBeUndefined();
+  });
+
+  it("updateSchedule persists kind/sourceId and old schedules keep parsing (Fase 4)", async () => {
+    const { resetSchedulesDirCache, createSchedule, updateSchedule, getSchedule } = await import("./storage");
+    resetSchedulesDirCache();
+
+    const created = createSchedule({
+      name: "Multi",
+      cronExpression: "0 3 * * *",
+      timezone: "UTC",
+      module: "all",
+      target: "source",
+      enabled: true,
+    });
+
+    const updated = updateSchedule(created.id, { kind: "sql", sourceId: "02" });
+    expect(updated?.kind).toBe("sql");
+    expect(updated?.sourceId).toBe("02");
+
+    const fetched = getSchedule(created.id);
+    expect(fetched?.kind).toBe("sql");
+    expect(fetched?.sourceId).toBe("02");
+
+    // Un patch posterior sin kind/sourceId los conserva.
+    const renamed = updateSchedule(created.id, { name: "Renombrado" });
+    expect(renamed?.kind).toBe("sql");
+    expect(renamed?.sourceId).toBe("02");
+  });
+
   function resolveDir(): string {
     return path.join(tempDir, ".schedules");
   }

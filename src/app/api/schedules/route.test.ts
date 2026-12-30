@@ -13,6 +13,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { createSession, destroySession } from "@/server/auth/session-store";
 import { _resetProjectsCache } from "@/server/projects/registry";
+import { _resetSqlSourcesCache } from "@/server/sql/registry";
 
 const h = vi.hoisted(() => ({
   sessionToken: null as string | null,
@@ -54,6 +55,23 @@ function setProject01Env(): void {
 
 function clearProject01Env(): void {
   for (const key of projectEnvKeys) {
+    delete process.env[key];
+  }
+}
+
+// TRINITY Fase 4: envs del registro SQL (fuente "01" mysql completa).
+const sqlEnvKeys = ["SQL_01_NAME", "SQL_01_TYPE", "SQL_01_HOST", "SQL_01_USER", "SQL_01_PASSWORD"];
+
+function setSql01Env(): void {
+  process.env.SQL_01_NAME = "neofit-mysql";
+  process.env.SQL_01_TYPE = "mysql";
+  process.env.SQL_01_HOST = "10.0.0.5";
+  process.env.SQL_01_USER = "backup";
+  process.env.SQL_01_PASSWORD = "secret-sql";
+}
+
+function clearSqlEnv(): void {
+  for (const key of sqlEnvKeys) {
     delete process.env[key];
   }
 }
@@ -188,5 +206,241 @@ describe("POST /api/schedules (projectIds)", () => {
     h.csrfToken = null;
     const noCsrf = await POST(makeRequest(baseInput));
     expect(noCsrf.status).toBe(403);
+  });
+});
+
+describe("POST /api/schedules (kind sql — TRINITY Fase 4)", () => {
+  let tempDir: string;
+  let originalEnv: string | undefined;
+  let sessionToken = "";
+
+  beforeEach(async () => {
+    tempDir = mkdtempSync(path.join(tmpdir(), "aet-schedules-sql-api-"));
+    originalEnv = process.env.BACKUP_OUTPUT_DIR;
+    process.env.BACKUP_OUTPUT_DIR = tempDir;
+
+    clearProject01Env();
+    setProject01Env();
+    _resetProjectsCache();
+    clearSqlEnv();
+    setSql01Env();
+    _resetSqlSourcesCache();
+
+    const { resetSchedulesDirCache } = await import("@/server/schedules/storage");
+    resetSchedulesDirCache();
+
+    h.sessionToken = null;
+    h.csrfToken = "good-csrf";
+    sessionToken = createSession("admin");
+    h.sessionToken = sessionToken;
+  });
+
+  afterEach(() => {
+    destroySession(sessionToken);
+    if (originalEnv === undefined) {
+      delete process.env.BACKUP_OUTPUT_DIR;
+    } else {
+      process.env.BACKUP_OUTPUT_DIR = originalEnv;
+    }
+    clearProject01Env();
+    clearSqlEnv();
+    _resetProjectsCache();
+    _resetSqlSourcesCache();
+    if (tempDir) {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  const sqlInput = {
+    name: "Neo MySQL nightly",
+    cronExpression: "0 3 * * *",
+    timezone: "UTC",
+    enabled: true,
+    kind: "sql" as const,
+    sourceId: "01",
+  };
+
+  it("crea un schedule sql con sourceId válido y lo enriquece con sourceName", async () => {
+    const { POST } = await import("./route");
+    const res = await POST(makeRequest(sqlInput));
+    expect(res.status).toBe(201);
+    const body = (await res.json()) as {
+      schedule: { kind?: string; sourceId?: string; sourceName?: string };
+    };
+    expect(body.schedule.kind).toBe("sql");
+    expect(body.schedule.sourceId).toBe("01");
+    expect(body.schedule.sourceName).toBe("neofit-mysql");
+  });
+
+  it("devuelve 400 con mensaje exacto si kind sql no trae sourceId", async () => {
+    const { POST } = await import("./route");
+    const res = await POST(
+      makeRequest({
+        name: sqlInput.name,
+        cronExpression: sqlInput.cronExpression,
+        timezone: sqlInput.timezone,
+        enabled: sqlInput.enabled,
+        kind: sqlInput.kind,
+      }),
+    );
+    expect(res.status).toBe(400);
+    const body = (await res.json()) as { error: string };
+    expect(body.error).toBe("Fuente SQL requerida para schedules SQL");
+  });
+
+  it("devuelve 400 'Fuente SQL desconocida: <id>' si la fuente no existe", async () => {
+    const { POST } = await import("./route");
+    const res = await POST(makeRequest({ ...sqlInput, sourceId: "99" }));
+    expect(res.status).toBe(400);
+    const body = (await res.json()) as { error: string };
+    expect(body.error).toBe("Fuente SQL desconocida: 99");
+  });
+
+  it("devuelve 503 con issues si el registro SQL está roto (SqlConfigError)", async () => {
+    clearSqlEnv();
+    process.env.SQL_01_NAME = "roto";
+    process.env.SQL_01_TYPE = "oracle";
+    _resetSqlSourcesCache();
+
+    const { POST } = await import("./route");
+    const res = await POST(makeRequest(sqlInput));
+    expect(res.status).toBe(503);
+    const body = (await res.json()) as { error: string; issues?: string[] };
+    expect(body.error).toBe("Configuración de fuentes SQL inválida");
+    expect(Array.isArray(body.issues)).toBe(true);
+    expect(body.issues?.length).toBeGreaterThan(0);
+  });
+
+  it("kind sql ignora projectIds/module/staggerSeconds del payload (no valida projectIds)", async () => {
+    // projectIds "nope" NO existe en el registro Appwrite: si el runner lo
+    // validara, esto daría 400. Con kind sql debe ignorarse y crear (201).
+    const { POST } = await import("./route");
+    const res = await POST(
+      makeRequest({ ...sqlInput, projectIds: ["nope"], module: "auth", staggerSeconds: 60 }),
+    );
+    expect(res.status).toBe(201);
+    const body = (await res.json()) as { schedule: { kind?: string } };
+    expect(body.schedule.kind).toBe("sql");
+  });
+
+  it('kind "appwrite" explícito se comporta como ausente (valida projectIds)', async () => {
+    const { POST } = await import("./route");
+    const res = await POST(makeRequest({ ...baseInput, kind: "appwrite", projectIds: ["nope"] }));
+    expect(res.status).toBe(400);
+    const body = (await res.json()) as { error: string };
+    expect(body.error).toBe("Proyecto desconocido: nope");
+  });
+});
+
+describe("GET /api/schedules (sourceName sql — TRINITY Fase 4)", () => {
+  let tempDir: string;
+  let originalEnv: string | undefined;
+  let sessionToken = "";
+
+  beforeEach(async () => {
+    tempDir = mkdtempSync(path.join(tmpdir(), "aet-schedules-get-api-"));
+    originalEnv = process.env.BACKUP_OUTPUT_DIR;
+    process.env.BACKUP_OUTPUT_DIR = tempDir;
+
+    clearProject01Env();
+    setProject01Env();
+    _resetProjectsCache();
+    clearSqlEnv();
+    setSql01Env();
+    _resetSqlSourcesCache();
+
+    const { resetSchedulesDirCache } = await import("@/server/schedules/storage");
+    resetSchedulesDirCache();
+
+    h.sessionToken = null;
+    h.csrfToken = "good-csrf";
+    sessionToken = createSession("admin");
+    h.sessionToken = sessionToken;
+  });
+
+  afterEach(() => {
+    destroySession(sessionToken);
+    if (originalEnv === undefined) {
+      delete process.env.BACKUP_OUTPUT_DIR;
+    } else {
+      process.env.BACKUP_OUTPUT_DIR = originalEnv;
+    }
+    clearProject01Env();
+    clearSqlEnv();
+    _resetProjectsCache();
+    _resetSqlSourcesCache();
+    if (tempDir) {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("enriquece el summary sql con sourceName resuelto del registro", async () => {
+    const { createSchedule } = await import("@/server/schedules/storage");
+    createSchedule({
+      name: "Neo MySQL nightly",
+      cronExpression: "0 3 * * *",
+      timezone: "UTC",
+      module: "all",
+      target: "source",
+      enabled: true,
+      kind: "sql",
+      sourceId: "01",
+    });
+
+    const { GET } = await import("./route");
+    const res = await GET();
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      schedules: Array<{ kind?: string; sourceId?: string; sourceName?: string }>;
+    };
+    const sql = body.schedules.find((entry) => entry.kind === "sql");
+    expect(sql?.sourceId).toBe("01");
+    expect(sql?.sourceName).toBe("neofit-mysql");
+  });
+
+  it("deja sourceName undefined si la fuente sql ya no existe", async () => {
+    const { createSchedule } = await import("@/server/schedules/storage");
+    // sourceId apuntando a una fuente que el registro no conoce.
+    createSchedule({
+      name: "Huérfano",
+      cronExpression: "0 3 * * *",
+      timezone: "UTC",
+      module: "all",
+      target: "source",
+      enabled: true,
+      kind: "sql",
+      sourceId: "99",
+    });
+
+    const { GET } = await import("./route");
+    const res = await GET();
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      schedules: Array<{ sourceId?: string; sourceName?: string }>;
+    };
+    const orphan = body.schedules.find((entry) => entry.sourceId === "99");
+    expect(orphan?.sourceName).toBeUndefined();
+  });
+
+  it("los summaries legacy no llevan kind/sourceId/sourceName", async () => {
+    const { createSchedule } = await import("@/server/schedules/storage");
+    createSchedule({
+      name: "neofit diario",
+      cronExpression: "0 3 * * *",
+      timezone: "UTC",
+      module: "all",
+      target: "source",
+      enabled: true,
+    });
+
+    const { GET } = await import("./route");
+    const res = await GET();
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      schedules: Array<{ kind?: string; sourceId?: string; sourceName?: string }>;
+    };
+    const legacy = body.schedules.find((entry) => entry.sourceId === undefined);
+    expect(legacy?.kind).toBeUndefined();
+    expect(legacy?.sourceName).toBeUndefined();
   });
 });

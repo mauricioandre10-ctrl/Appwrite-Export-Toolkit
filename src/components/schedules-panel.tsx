@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { ScheduleCard, type ScheduleRunProject, type ScheduleViewModel } from "./schedule-card";
-import { ScheduleFormDialog, type ScheduleFormValues } from "./schedule-form-dialog";
+import { ScheduleFormDialog, type ScheduleFormValues, type SqlScheduleFormValues } from "./schedule-form-dialog";
 import { toFriendlyApiError } from "@/components/api-error";
 
 function getCsrfHeaders(): Record<string, string> {
@@ -25,6 +25,12 @@ type ApiSchedule = {
   projectIds?: string[];
   /** Segundos de espera entre respaldos de proyectos (solo con ≥2 proyectos). */
   staggerSeconds?: number;
+  /** Tipo de schedule (Fase 4 / TRINITY): ausente = "appwrite" (backend viejo). */
+  kind?: "appwrite" | "sql";
+  /** Fuente SQL asociada; solo con kind "sql". */
+  sourceId?: string;
+  /** Nombre legible de la fuente SQL, ya resuelto por el server en el GET. */
+  sourceName?: string;
   createdAt: string;
   updatedAt: string;
   lastRunAt?: string;
@@ -69,6 +75,9 @@ function toViewModel(s: ApiSchedule): ScheduleViewModel {
     enabled: s.enabled,
     projectIds: s.projectIds,
     staggerSeconds: s.staggerSeconds,
+    kind: s.kind,
+    sourceId: s.sourceId,
+    sourceName: s.sourceName,
     lastRunAt: s.lastRunAt,
     lastRunStatus: s.lastRunStatus,
     lastRunTrigger: s.lastRunTrigger,
@@ -207,7 +216,7 @@ export function SchedulesPanel() {
     });
   }
 
-  async function handleCreate(values: ScheduleFormValues) {
+  async function handleCreate(values: ScheduleFormValues | SqlScheduleFormValues) {
     const res = await fetch("/api/schedules", {
       method: "POST",
       headers: { "Content-Type": "application/json", ...getCsrfHeaders() },
@@ -223,7 +232,7 @@ export function SchedulesPanel() {
     await loadSchedules();
   }
 
-  async function handleUpdate(values: ScheduleFormValues) {
+  async function handleUpdate(values: ScheduleFormValues | SqlScheduleFormValues) {
     if (editing === null) return;
     const res = await fetch(`/api/schedules/${encodeURIComponent(editing.id)}`, {
       method: "PATCH",
@@ -383,6 +392,10 @@ export function SchedulesPanel() {
           enabled: editing.enabled,
           projectIds: editing.projectIds,
           staggerSeconds: editing.staggerSeconds,
+          // Fase 4: precarga del tipo SQL. Schedules viejos sin kind caen a
+          // "appwrite" (fallback explícito en el form).
+          kind: editing.kind ?? "appwrite",
+          sourceId: editing.sourceId,
         }
       : undefined;
 
