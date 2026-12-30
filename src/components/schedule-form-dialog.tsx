@@ -111,7 +111,7 @@ export function ScheduleFormDialog({ open, initial, onClose, onSubmit, mode }: P
   // A diferencia del export manual, acá NO se preselecciona todo.
   const [selectedProjectIds, setSelectedProjectIds] = useState<string[]>(() => initial?.projectIds ?? []);
   const [staggerSeconds, setStaggerSeconds] = useState<number>(initial?.staggerSeconds ?? DEFAULT_STAGGER_SECONDS);
-  const { projects } = useProjects();
+  const { projects, error: projectsError } = useProjects();
 
   // A11y: foco al panel al abrir y devolución del foco al elemento previo al cerrar.
   useEffect(() => {
@@ -318,6 +318,17 @@ export function ScheduleFormDialog({ open, initial, onClose, onSubmit, mode }: P
                   </p>
                 </label>
               ) : null}
+            </div>
+          ) : values.target === "source" && projectsError !== null ? (
+            // Diagnóstico visible: si el registro no se pudo cargar (503 por
+            // envs PROJECT_NN_* a medias, 401, etc.) el form avisa en vez de
+            // esconder la sección en silencio.
+            <div className="rounded-2xl border border-amber-300/30 bg-amber-300/10 p-4" role="status">
+              <p className="text-xs font-bold text-amber-100">No se pudo cargar el registro de proyectos</p>
+              <p className="mt-1 text-[11px] leading-relaxed text-amber-200/80">
+                {projectsError} El schedule usará el proyecto default (env). Revisá la pestaña Proyectos y las
+                variables PROJECT_NN_* en el servidor (cada bloque necesita sus 4 campos completos).
+              </p>
             </div>
           ) : null}
 
