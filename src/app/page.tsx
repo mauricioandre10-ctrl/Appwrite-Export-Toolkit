@@ -13,6 +13,7 @@ import { deleteBackup, deleteBackupBatch, getBackupDeletionInfo, formatBytes } f
 import { ExportPanel } from "@/components/export-panel";
 import { ImportPanel } from "@/components/import-panel";
 import { ProjectsPanel } from "@/components/projects-panel";
+import { SqlPanel } from "@/components/sql-panel";
 import { SchedulesPanel } from "@/components/schedules-panel";
 import { BackupWarnings } from "@/components/backup-warnings";
 import { ProjectFilterBar } from "@/components/project-filter-bar";
@@ -142,14 +143,16 @@ function DashboardShell({
   csrfToken?: string | null | undefined;
 }) {
   const latest = backups[0];
-  const activeTab: "export" | "import" | "schedules" | "projects" =
+  const activeTab: "export" | "import" | "schedules" | "projects" | "sql" =
     params?.tab === "projects"
       ? "projects"
       : params?.tab === "import"
         ? "import"
         : params?.tab === "schedules"
           ? "schedules"
-          : "export";
+          : params?.tab === "sql"
+            ? "sql"
+            : "export";
 
   return (
     <main className="min-h-screen bg-[#071015] text-slate-50">
@@ -181,6 +184,8 @@ function DashboardShell({
           <SchedulesSection />
         ) : activeTab === "projects" ? (
           <ProjectsSection />
+        ) : activeTab === "sql" ? (
+          <SqlSection backups={backups} />
         ) : (
           <ExportSection backups={backups} latest={latest} configError={configError} csrfToken={csrfToken} />
         )}
@@ -203,8 +208,8 @@ function DashboardShell({
   );
 }
 
-/** Barra de navegacion por tabs: Proyectos, Export, Schedules e Import. */
-function AppBar({ activeTab }: { activeTab: "export" | "import" | "schedules" | "projects" }) {
+/** Barra de navegacion por tabs: Proyectos, Export, Schedules, Import y SQL. */
+function AppBar({ activeTab }: { activeTab: "export" | "import" | "schedules" | "projects" | "sql" }) {
   return (
     <nav className="mt-5 flex gap-1 overflow-x-auto rounded-2xl border border-white/10 bg-white/[0.04] p-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
       <Link
@@ -255,6 +260,18 @@ function AppBar({ activeTab }: { activeTab: "export" | "import" | "schedules" | 
           <ImportIcon /> Import
         </span>
       </Link>
+      <Link
+        href="/?tab=sql"
+        className={`shrink-0 whitespace-nowrap rounded-xl px-5 py-3 text-center text-sm font-bold transition lg:flex-1 ${
+          activeTab === "sql"
+            ? "bg-cyan-300 text-slate-950"
+            : "text-slate-300 hover:bg-white/10"
+        }`}
+      >
+        <span className="flex items-center justify-center gap-2">
+          <SqlIcon /> SQL
+        </span>
+      </Link>
     </nav>
   );
 }
@@ -267,6 +284,11 @@ function SchedulesSection() {
 /** Wrapper de la seccion de registro de proyectos (datos traídos por el panel). */
 function ProjectsSection() {
   return <ProjectsPanel />;
+}
+
+/** Wrapper de la seccion SQL: pasa el catalogo de backups para el restore. */
+function SqlSection({ backups }: { backups: BackupSummary[] }) {
+  return <SqlPanel backups={backups} />;
 }
 
 /** Seccion de exportacion: metricas del ultimo backup, panel de export y historial. */
@@ -619,6 +641,7 @@ function LatestBackupCard({ backup, csrfToken }: { backup: BackupSummary | undef
       <p className="text-sm font-semibold tracking-[0.24em] text-emerald-200 uppercase">Ultimo backup</p>
       <div className="mt-3 flex flex-wrap items-center gap-2">
         <ProjectPill name={projectDisplayName(backup)} />
+        {isSqlBackup(backup) ? <SqlKindPill /> : null}
         <h2 className="min-w-0 break-all font-mono text-xs font-normal text-slate-400">{backup.backupId}</h2>
       </div>
       <p className="mt-2 text-sm text-slate-400">{formatDate(backup.exportedAt)}</p>
@@ -685,6 +708,27 @@ function LatestBackupCard({ backup, csrfToken }: { backup: BackupSummary | undef
  * todavía no lo incluya; el fallback visible es el projectId truncado.
  */
 type BackupWithProject = BackupSummary & { projectName?: string };
+
+/**
+ * Vista local del campo `kind` (Fase 3): el manifest SQL lo trae como
+ * `"sql"`; ausente = appwrite (retrocompatible). Se declara aquí para
+ * compilar aunque el tipo de `catalog.ts` todavía no lo incluya.
+ */
+type SqlBackupView = BackupSummary & { kind?: "appwrite" | "sql" };
+
+/** Un backup del catálogo es de tipo SQL cuando `kind === "sql"`. */
+function isSqlBackup(backup: BackupSummary): boolean {
+  return (backup as SqlBackupView).kind === "sql";
+}
+
+/** Pill cian "SQL" para backups SQL del catálogo (mismo estilo que ProjectPill). */
+function SqlKindPill() {
+  return (
+    <span className="inline-flex shrink-0 items-center rounded-full border border-cyan-300/30 bg-cyan-300/10 px-2.5 py-1 text-xs font-bold text-cyan-200">
+      SQL
+    </span>
+  );
+}
 
 /** projectId truncado como identidad legible cuando el backup no trae nombre resuelto. */
 function truncateProjectId(projectId: string): string {
@@ -766,6 +810,7 @@ function BackupHistory({ backups, csrfToken }: { backups: BackupSummary[]; csrfT
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-2">
                     <ProjectPill name={projectDisplayName(backup)} />
+                    {isSqlBackup(backup) ? <SqlKindPill /> : null}
                     <BackupStatusBadge status={overallStatus} />
                   </div>
                   <div className="mt-1.5 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
@@ -969,6 +1014,17 @@ function ProjectsIcon() {
     <svg className="size-4" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
       <path d="M8 1.5 14 4.75v6.5L8 14.5 2 11.25v-6.5L8 1.5Z" />
       <path d="M2 4.75 8 8l6-3.25M8 8v6.5" />
+    </svg>
+  );
+}
+
+/** Icono SVG de bases de datos SQL (cilindro apilado). */
+function SqlIcon() {
+  return (
+    <svg className="size-4" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <ellipse cx="8" cy="3.5" rx="5.5" ry="2" />
+      <path d="M2.5 3.5v9c0 1.1 2.46 2 5.5 2s5.5-.9 5.5-2v-9" />
+      <path d="M2.5 8c0 1.1 2.46 2 5.5 2s5.5-.9 5.5-2" />
     </svg>
   );
 }

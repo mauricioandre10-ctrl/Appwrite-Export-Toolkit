@@ -5,7 +5,8 @@ import { NextResponse } from "next/server";
 import { isValidSessionToken, sessionCookieName } from "@/server/auth/session";
 import { validateCsrfToken, getCsrfTokenFromRequest } from "@/server/auth/csrf";
 import { isSessionRateLimited, recordSessionRequest } from "@/server/auth/rate-limit";
-import { validateScheduleProjectIds } from "@/server/schedules/project-ids";
+import { validateKnownIds } from "@/server/api/validate-ids";
+import { getProjects } from "@/server/projects/registry";
 import { deleteSchedule, getSchedule, updateSchedule } from "@/server/schedules/storage";
 import { refreshAfterPatch, unregister } from "@/server/schedules/scheduler-engine";
 import { schedulePatchSchema, type SchedulePatch } from "@/server/schedules/types";
@@ -81,15 +82,22 @@ export async function PATCH(request: Request, context: RouteContext): Promise<Ne
 
   // TRINITY Fase 2: projectIds deduplicados y validados contra el registro
   // (400 por id desconocido; 503 si la configuración de proyectos está rota).
-  const projectIdsCheck = validateScheduleProjectIds(parsed.data.projectIds);
+  // TRINITY Fase 2: projectIds deduplicados y validados contra el registro
+  // vía el validador genérico compartido (400 id desconocido; 503 config rota).
+  const projectIdsCheck = validateKnownIds({
+    raw: parsed.data.projectIds,
+    listKnown: () => getProjects().map((project) => project.id),
+    configErrorMessage: "Configuración de proyectos inválida",
+    unknownErrorMessage: (id) => `Proyecto desconocido: ${id}`,
+  });
   if (!projectIdsCheck.ok) {
     logApiRejection("PATCH /api/schedules/[id]", projectIdsCheck.status);
     return NextResponse.json(projectIdsCheck.body, { status: projectIdsCheck.status });
   }
 
   let patch: SchedulePatch = parsed.data;
-  if (projectIdsCheck.projectIds !== undefined) {
-    patch = { ...parsed.data, projectIds: projectIdsCheck.projectIds };
+  if (projectIdsCheck.ids !== undefined) {
+    patch = { ...parsed.data, projectIds: projectIdsCheck.ids };
   }
 
   const nextCron = parsed.data.cronExpression ?? existing.cronExpression;

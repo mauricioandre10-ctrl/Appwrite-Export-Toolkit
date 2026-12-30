@@ -47,6 +47,10 @@ vi.mock("@/server/appwrite/client", () => ({
 vi.mock("@/server/appwrite/config", () => ({
   loadAppwriteConfig: loadAppwriteConfigMock,
   loadTargetConfig: loadTargetConfigMock,
+  // TRINITY Fase 3: job-streamer importa el pipeline SQL (que resuelve el
+  // directorio de backups con este helper). Las rutas SQL no se ejecutan en
+  // estos tests, pero el export nombrado debe existir en el mock.
+  resolveBackupDir: vi.fn((dir: string) => dir),
 }));
 
 vi.mock("@/server/import/progress-store", () => ({

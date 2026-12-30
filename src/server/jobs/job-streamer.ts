@@ -5,6 +5,10 @@ import { loadAppwriteConfig, loadTargetConfig, type AppwriteConfig } from "../ap
 import { cleanupOldJobs, completeJob, getJob, updateJob, type JobProgress } from "../import/progress-store";
 import { getProject } from "../projects/registry";
 import { projectToAppwriteConfig } from "../projects/config-mapping";
+import { executeSqlExport } from "../sql/export-execution";
+import { importSqlBackup } from "../sql/import/sql-importer";
+import { getSqlSource, SqlConfigError } from "../sql/registry";
+import type { SqlSourceProfile } from "../sql/types";
 import { logger } from "../utils/logger";
 
 /** Evento emitido durante el streaming de un job, incluyendo progreso, finalización o error. */
@@ -174,9 +178,22 @@ export async function runJobExecution(job: JobProgress): Promise<void> {
     await updateJob(job.jobId, { status: "running" });
 
     if (job.type === "export") {
-      await runExportExecution(job.jobId, job.module || "all", job.projectRef);
+      // TRINITY Fase 3: con sourceRef el job es un export SQL (lo crean
+      // POST /api/sql-export y el batch SQL); sin él, la ruta Appwrite
+      // histórica (projectRef = proyecto del registro, o config por env).
+      if (job.sourceRef !== undefined) {
+        await runSqlExportExecution(job.jobId, job.sourceRef);
+      } else {
+        await runExportExecution(job.jobId, job.module || "all", job.projectRef);
+      }
     } else {
-      await runImportExecution(job.jobId, job.module || "all", job.result as string | undefined);
+      // TRINITY Fase 3: con sourceRef el job es un import SQL (result =
+      // backupId, sourceRef = fuente destino); sin él, la ruta Appwrite.
+      if (job.sourceRef !== undefined) {
+        await runSqlImportExecution(job.jobId, job.result as string | undefined, job.sourceRef, job.policy);
+      } else {
+        await runImportExecution(job.jobId, job.module || "all", job.result as string | undefined);
+      }
     }
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
@@ -237,6 +254,71 @@ async function runImportExecution(jobId: string, moduleParam: string, backupId: 
     config,
     services,
     backupPath: backupId,
+    jobId,
+  });
+
+  await completeJob(jobId, result);
+}
+
+/**
+ * TRINITY Fase 3: ejecución de un export SQL (job con `sourceRef`).
+ *
+ * Una fuente inexistente en el registro SQL completa el job con error
+ * (mismo patrón que un `projectRef` inexistente en la ruta Appwrite). Un
+ * registro SQL roto (SqlConfigError) también completa el job con los issues
+ * en vez de propagar. Los errores duros del export se relanzan: el catch de
+ * {@link runJobExecution} los traduce a completeJob(failed) (A12).
+ */
+async function runSqlExportExecution(jobId: string, sourceId: string): Promise<void> {
+  let source: SqlSourceProfile;
+  try {
+    const found = getSqlSource(sourceId);
+    if (found === null) {
+      await completeJob(jobId, undefined, `Fuente SQL «${sourceId}» no encontrada en la configuración`);
+      return;
+    }
+    source = found;
+  } catch (err) {
+    if (err instanceof SqlConfigError) {
+      await completeJob(jobId, undefined, `Configuración de fuentes SQL inválida: ${err.issues.join("; ")}`);
+      return;
+    }
+    throw err;
+  }
+
+  const result = await executeSqlExport({ source, jobId });
+
+  // C1-consumidor (mismo criterio que el export Appwrite): un export SQL con
+  // status "failed" no se completa con éxito.
+  if (result.status === "failed") {
+    await completeJob(jobId, result, "SQL export failed: one or more databases failed");
+    return;
+  }
+
+  await completeJob(jobId, result);
+}
+
+/**
+ * TRINITY Fase 3: ejecución de un import SQL (job con `sourceRef` = fuente
+ * destino y `result` = backupId). La validación fail-closed del backup vive
+ * dentro de {@link importSqlBackup}: un backup corrupto produce un resultado
+ * con status "failed" y `validationErrors` (mismo patrón que el import
+ * Appwrite), no un error de infraestructura.
+ */
+async function runSqlImportExecution(
+  jobId: string,
+  backupId: string | undefined,
+  sourceId: string,
+  policy: "skip" | "replace" | undefined,
+): Promise<void> {
+  if (!backupId) {
+    throw new Error("No se encontro backupId en el job");
+  }
+
+  const result = await importSqlBackup({
+    backupId,
+    targetSourceId: sourceId,
+    ...(policy !== undefined ? { policy } : {}),
     jobId,
   });
 

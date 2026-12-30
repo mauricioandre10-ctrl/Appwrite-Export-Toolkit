@@ -2,6 +2,7 @@ import { access, readdir, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 
 import { sha256File } from "../backup/checksum-service";
+import { validateSqlBackup } from "../sql/backup-validator";
 import type { BackupCounts, BackupManifest, BackupModule } from "../types/backup";
 
 /** Nivel de severidad de un problema de validación encontrado en el backup. */
@@ -35,6 +36,12 @@ export type BackupValidationResult = {
     users: number;
     storageFiles: number;
     databaseDocuments: number;
+    /** TRINITY Fase 3: bases de datos del backup (solo backups kind=sql). */
+    databases?: number;
+    /** TRINITY Fase 3: tablas del backup (solo backups kind=sql). */
+    tables?: number;
+    /** TRINITY Fase 3: filas totales del backup (solo backups kind=sql). */
+    rows?: number;
   };
   /** Lista de todos los problemas encontrados durante la validación. */
   issues: ValidationIssue[];
@@ -55,8 +62,8 @@ type BackupContext = {
 /** IDs de Appwrite admitidos como segmento de ruta (misma regex que el export/import). */
 const SAFE_RESOURCE_ID = /^[A-Za-z0-9._-]+$/;
 
-/** Directorios de módulo esperables en la raíz de un backup. */
-const MODULE_DIRECTORIES = ["auth", "databases", "storage"] as const;
+/** Directorios de módulo esperables en la raíz de un backup Appwrite. */
+const MODULE_DIRECTORIES: readonly BackupModule[] = ["auth", "databases", "storage"];
 
 /**
  * Valida la integridad completa de un backup exportado por Appwrite.
@@ -73,6 +80,9 @@ const MODULE_DIRECTORIES = ["auth", "databases", "storage"] as const;
  * - La validación de auth/storage/databases se ejecuta según lo presente en disco,
  *   no según `manifest.modules` (input del atacante).
  * - `counts` ausentes generan un warning fuerte (no apagan las comparaciones).
+ * - TRINITY Fase 3: si el manifest trae `kind: "sql"`, la validación se rutea a
+ *   {@link validateSqlBackup} (layout `sql/<database>/…`). Sin `kind`, el
+ *   comportamiento es idéntico al histórico (backups Appwrite).
  *
  * @param backupRootInput - Ruta (absoluta o relativa) al directorio raíz del backup.
  * @returns Objeto con el resultado de la validación, incluyendo errores, warnings y conteos.
@@ -92,6 +102,13 @@ export async function validateBackup(backupRootInput: string): Promise<BackupVal
   };
 
   const manifest = await readManifest(root, issues);
+
+  // TRINITY Fase 3: los backups `kind: "sql"` se validan con su propio layout
+  // (`sql/<database>/…`). Un manifest sin `kind` (o con `"appwrite"`) sigue la
+  // ruta histórica EXACTAMENTE igual (retrocompatibilidad por diseño).
+  if (manifest !== null && manifest.kind === "sql") {
+    return validateSqlBackup(root);
+  }
 
   // Expectativas derivadas del disco: se recorren todos los archivos reales.
   const diskFiles = await collectDiskFiles(context);

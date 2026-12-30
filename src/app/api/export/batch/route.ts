@@ -4,8 +4,9 @@ import { z } from "zod";
 import { guardApiRequest } from "@/server/api/guard";
 import { createJob, createJobId, updateJob, type JobProgress } from "@/server/import/progress-store";
 import { runBatchExport } from "@/server/projects/batch";
-import { getProjects, ProjectConfigError } from "@/server/projects/registry";
-import type { ProjectProfile } from "@/server/projects/types";
+import { validateKnownIds } from "@/server/api/validate-ids";
+import { getProjects } from "@/server/projects/registry";
+import { logApiRejection } from "@/server/utils/api-rejection";
 import { logger } from "@/server/utils/logger";
 
 export const dynamic = "force-dynamic";
@@ -56,26 +57,24 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: "Invalid request body" }, { status: 400 });
   }
 
-  const projectIds = [...new Set(parsed.data.projectIds)];
-
-  // Una sola lectura del registro: si la configuración es inválida se responde
-  // 503 con los issues (mismo criterio que GET /api/projects) en vez de dejar
-  // propagar ProjectConfigError como error no controlado.
-  let projects: ProjectProfile[];
-  try {
-    projects = getProjects();
-  } catch (err) {
-    if (err instanceof ProjectConfigError) {
-      return NextResponse.json({ error: "Configuración de proyectos inválida", issues: err.issues }, { status: 503 });
-    }
-    throw err;
+  // Validación contra el registro vía el validador genérico compartido
+  // (dedupe + 400 por id desconocido; 503 con issues si la config está rota —
+  // mismo criterio que GET /api/projects).
+  const validation = validateKnownIds({
+    raw: parsed.data.projectIds,
+    listKnown: () => getProjects().map((project) => project.id),
+    configErrorMessage: "Configuración de proyectos inválida",
+    unknownErrorMessage: (id) => `Proyecto desconocido: ${id}`,
+  });
+  if (!validation.ok) {
+    logApiRejection("POST /api/export/batch", validation.status);
+    return NextResponse.json(validation.body, { status: validation.status });
   }
+  // zod (min 1) garantiza que el arreglo viene: ids nunca es undefined acá.
+  const projectIds = validation.ids ?? [];
 
-  for (const id of projectIds) {
-    if (!projects.some((project) => project.id === id)) {
-      return NextResponse.json({ error: `Proyecto desconocido: ${id}` }, { status: 400 });
-    }
-  }
+  // El registro ya quedó validado: esta lectura no lanza. Se usa para los nombres.
+  const projects = getProjects();
 
   const total = projectIds.length;
   const batchJobId = await createJobId("export");

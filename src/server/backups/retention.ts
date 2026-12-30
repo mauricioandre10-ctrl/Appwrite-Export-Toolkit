@@ -24,10 +24,11 @@ export type RetentionResult = {
 const DEFAULT_ORPHAN_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
 /**
- * Aplica la política de retención POR PROYECTO: conserva los `maxRetention`
- * backups más recientes de CADA proyecto y elimina los excedentes de cada grupo
- * (los más antiguos de ese proyecto). Un export de un proyecto NUNCA borra
- * backups de otro proyecto.
+ * Aplica la política de retención POR PROYECTO Y POR TIPO de backup (`kind`
+ * Appwrite/SQL): conserva los `maxRetention` backups más recientes de CADA
+ * grupo y elimina los excedentes de cada grupo (los más antiguos de ese
+ * proyecto). Un export de un proyecto NUNCA borra backups de otro proyecto
+ * ni de otro tipo (los ids numerados SQL_01..24 y PROJECT_01..24 colisionan).
  *
  * Reglas de protección:
  * - El límite se aplica por grupo: los backups elegibles se agrupan por
@@ -113,15 +114,19 @@ export async function pruneRetainedBackups(
 }
 
 /**
- * Agrupa los summaries elegibles por `projectId` preservando el orden de aparición
- * (recencia). Un summary sin projectId (vacío) se trata como su PROPIO grupo: nunca
- * se mezcla con backups de otros proyectos desconocidos.
+ * Agrupa los summaries elegibles por `kind` + `projectId` preservando el orden
+ * de aparición (recencia). La clave incluye el tipo de backup porque los ids
+ * numerados de las fuentes SQL (SQL_01..24) colisionan con los de proyectos
+ * Appwrite (PROJECT_01..24): un backup SQL NUNCA poda backups Appwrite ni
+ * viceversa. Un summary sin projectId (vacío) se trata como su PROPIO grupo:
+ * nunca se mezcla con backups de otros proyectos desconocidos.
  */
 function groupByProject(eligible: BackupSummary[]): Map<string, BackupSummary[]> {
   const groups = new Map<string, BackupSummary[]>();
 
   for (const summary of eligible) {
-    const key = summary.projectId.length > 0 ? `project:${summary.projectId}` : `unknown:${summary.backupId}`;
+    const kind = summary.kind === "sql" ? "sql" : "appwrite";
+    const key = summary.projectId.length > 0 ? `${kind}:${summary.projectId}` : `unknown:${summary.backupId}`;
     const group = groups.get(key);
     if (group === undefined) {
       groups.set(key, [summary]);

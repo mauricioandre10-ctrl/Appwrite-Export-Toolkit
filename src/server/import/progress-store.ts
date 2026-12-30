@@ -89,6 +89,13 @@ export const jobProgressSchema = z.object({
   // TRINITY Fase 1: proyecto del registro al que pertenece el job (opcional;
   // los job files viejos sin el campo siguen parseando).
   projectRef: z.string().min(1).optional(),
+  // TRINITY Fase 3: fuente SQL del registro SQL_NN_* a la que pertenece el job
+  // (export SQL = origen; import SQL = destino). Opcional; los job files
+  // viejos sin el campo siguen parseando (mismo patrón que projectRef).
+  sourceRef: z.string().min(1).optional(),
+  // TRINITY Fase 3: política de conflicto de un import SQL (opcional; solo lo
+  // usan los jobs de import con sourceRef).
+  policy: z.enum(["skip", "replace"]).optional(),
 });
 
 /**
@@ -109,6 +116,15 @@ export type JobProgress = {
   error?: string | undefined;
   /** TRINITY Fase 1: id del proyecto del registro al que pertenece el job. */
   projectRef?: string | undefined;
+  /**
+   * TRINITY Fase 3: id de la fuente SQL del registro (SQL_NN_*) a la que
+   * pertenece el job. En exports SQL es la fuente de origen; en imports SQL es
+   * la fuente destino. Su presencia redirige el dispatch de runJobExecution a
+   * la ruta SQL (ver job-streamer).
+   */
+  sourceRef?: string | undefined;
+  /** TRINITY Fase 3: política de conflicto de un import SQL ("skip" | "replace"). */
+  policy?: "skip" | "replace" | undefined;
 };
 
 function resolveJobsDir(): string {
@@ -149,6 +165,15 @@ async function getJobsDir(): Promise<string> {
   await fs.mkdir(dir, { recursive: true });
   cachedJobsDir = dir;
   return dir;
+}
+
+/**
+ * Test hook: invalida la caché del directorio de jobs (mismo patrón que
+ * `resetSchedulesDirCache`). Los tests que cambian BACKUP_OUTPUT_DIR entre
+ * casos necesitan que la caché no apunte a un directorio borrado.
+ */
+export function _resetJobsDirCache(): void {
+  cachedJobsDir = null;
 }
 
 let jobCounter = 0;
@@ -215,6 +240,8 @@ export async function createJob(jobId: string, type: "import" | "export"): Promi
     startedAt: new Date().toISOString(),
     finishedAt: "",
     projectRef: undefined,
+    sourceRef: undefined,
+    policy: undefined,
   };
   await writeJob(job);
   logger.info({ jobId, type }, "Job created");

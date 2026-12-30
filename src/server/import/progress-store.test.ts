@@ -151,6 +151,50 @@ describe("progress-store", () => {
       expect(job?.jobId).toBe(jobId);
       expect(job?.status).toBe("pending");
     });
+
+    it("parses LEGACY job files without sourceRef/policy (TRINITY Fase 3 retrocompat)", async () => {
+      const store = await freshStore();
+      const jobId = await store.createJobId("export");
+      // Job file con la forma HISTÓRICA (sin projectRef/sourceRef/policy).
+      writeFileSync(
+        path.join(jobsDir(), `${jobId}.json`),
+        JSON.stringify({
+          jobId,
+          type: "export",
+          status: "pending",
+          percent: 0,
+          phase: "initializing",
+          module: "all",
+          detail: "",
+          startedAt: new Date().toISOString(),
+          finishedAt: "",
+        }),
+        "utf-8",
+      );
+      const job = await store.getJob(jobId);
+      expect(job?.jobId).toBe(jobId);
+      expect(job?.sourceRef).toBeUndefined();
+      expect(job?.policy).toBeUndefined();
+    });
+
+    it("round-trips the optional sourceRef/policy fields (TRINITY Fase 3)", async () => {
+      const store = await freshStore();
+      const jobId = await store.createJobId("import");
+      await store.createJob(jobId, "import");
+      await store.updateJob(jobId, { sourceRef: "01", policy: "replace" });
+
+      const job = await store.getJob(jobId);
+      expect(job?.sourceRef).toBe("01");
+      expect(job?.policy).toBe("replace");
+
+      // Un policy inválido no pasa la validación Zod (fail-closed).
+      writeFileSync(
+        path.join(jobsDir(), `${jobId}.json`),
+        JSON.stringify({ ...(job as object), policy: "destroy" }),
+        "utf-8",
+      );
+      expect(await store.getJob(jobId)).toBeUndefined();
+    });
   });
 
   describe("cleanupOldJobs (M12/A18)", () => {

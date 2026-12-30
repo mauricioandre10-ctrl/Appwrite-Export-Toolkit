@@ -50,8 +50,11 @@ const configLogger = pino({
  *
  * @param configuredDir - Directorio configurado vía `BACKUP_OUTPUT_DIR`.
  * @returns Ruta absoluta del directorio de backups resuelto.
+ * @remarks Exportado (TRINITY Fase 3) para que el export SQL resuelva el
+ *   mismo directorio de salida reutilizando la cadena de candidatos, sin
+ *   depender de que estén cargadas las envs de Appwrite.
  */
-function resolveBackupDir(configuredDir: string): string {
+export function resolveBackupDir(configuredDir: string): string {
   const candidates = [
     configuredDir,
     "/data",

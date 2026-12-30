@@ -5,7 +5,7 @@ import { logger } from "../utils/logger";
 import { isManifest } from "../manifest/manifest-shape";
 import { isSafeBackupId } from "../backup/paths";
 import { resolveProjectName } from "../projects/registry";
-import type { BackupCounts, BackupManifest } from "../types/backup";
+import type { BackupCounts, BackupKind, BackupManifest } from "../types/backup";
 
 /** Resumen completo de un backup exportado, incluyendo metadatos, estado de los módulos y logs recientes. */
 export type BackupSummary = {
@@ -14,6 +14,12 @@ export type BackupSummary = {
   exportedAt: string;
   /** Timestamp de finalización del export (si el manifest lo incluye). */
   finishedAt?: string;
+  /**
+   * Tipo de backup (TRINITY Fase 3): se copia del manifest cuando está
+   * presente. `undefined` en backups viejos sin el campo (la UI los trata
+   * como "appwrite").
+   */
+  kind?: BackupKind;
   projectId: string;
   /**
    * Nombre legible del proyecto (Fase 1.5): el del manifest si lo trae; si no,
@@ -91,6 +97,10 @@ export async function listBackupSummaries(outputDir: string): Promise<BackupSumm
 
       if (manifest.finishedAt !== undefined) {
         summary.finishedAt = manifest.finishedAt;
+      }
+
+      if (manifest.kind !== undefined) {
+        summary.kind = manifest.kind;
       }
 
       // Nombre legible (Fase 1.5): primero el del manifest; si el backup es

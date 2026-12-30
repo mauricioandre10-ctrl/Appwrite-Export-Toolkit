@@ -7,7 +7,8 @@ import { validateCsrfToken, getCsrfTokenFromRequest } from "@/server/auth/csrf";
 import { isSessionRateLimited, recordSessionRequest } from "@/server/auth/rate-limit";
 import { getNextRun, register as registerSchedule } from "@/server/schedules/scheduler-engine";
 import { getCurrentJob } from "@/server/schedules/running-jobs";
-import { validateScheduleProjectIds } from "@/server/schedules/project-ids";
+import { validateKnownIds } from "@/server/api/validate-ids";
+import { getProjects } from "@/server/projects/registry";
 import { createSchedule, getSchedule, listScheduleSummaries } from "@/server/schedules/storage";
 import { scheduleInputSchema, type Schedule, type ScheduleInput, type ScheduleSummary } from "@/server/schedules/types";
 import { logApiRejection } from "@/server/utils/api-rejection";
@@ -151,16 +152,22 @@ export async function POST(request: Request): Promise<NextResponse> {
   }
 
   // TRINITY Fase 2: projectIds deduplicados y validados contra el registro
-  // (400 por id desconocido; 503 si la configuración de proyectos está rota).
-  const projectIdsCheck = validateScheduleProjectIds(parsed.data.projectIds);
+  // (400 por id desconocido; 503 si la configuración de proyectos está rota)
+  // vía el validador genérico compartido.
+  const projectIdsCheck = validateKnownIds({
+    raw: parsed.data.projectIds,
+    listKnown: () => getProjects().map((project) => project.id),
+    configErrorMessage: "Configuración de proyectos inválida",
+    unknownErrorMessage: (id) => `Proyecto desconocido: ${id}`,
+  });
   if (!projectIdsCheck.ok) {
     logApiRejection("POST /api/schedules", projectIdsCheck.status);
     return NextResponse.json(projectIdsCheck.body, { status: projectIdsCheck.status });
   }
 
   let createInput: ScheduleInput = parsed.data;
-  if (projectIdsCheck.projectIds !== undefined) {
-    createInput = { ...parsed.data, projectIds: projectIdsCheck.projectIds };
+  if (projectIdsCheck.ids !== undefined) {
+    createInput = { ...parsed.data, projectIds: projectIdsCheck.ids };
   }
 
   const created = createSchedule(createInput);

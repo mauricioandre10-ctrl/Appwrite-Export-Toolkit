@@ -49,6 +49,38 @@ export class NdjsonSink {
   destroy(): void {
     this.stream.destroy();
   }
+
+  /**
+   * Destruye el stream y espera su cierre completo (el fd queda libre).
+   *
+   * Úsalo en rutas de error ANTES de borrar o reemplazar el archivo: sin esta
+   * espera, el `open` pendiente del stream puede materializar el archivo
+   * después de un `unlink` (carrera open-vs-unlink) y dejar un residuo vacío.
+   *
+   * Si el stream ya falló (open rechazado, p. ej. el destino es un directorio)
+   * o ya estaba destruido, no hay fd pendiente que esperar y se resuelve
+   * de inmediato — nunca se cuelga esperando un "close" que no va a llegar.
+   */
+  async destroyAndWait(): Promise<void> {
+    if (this.streamError !== undefined || this.stream.destroyed) {
+      this.stream.destroy();
+      return;
+    }
+
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const done = (): void => {
+        if (settled) return;
+        settled = true;
+        resolve();
+      };
+      this.stream.once("close", done);
+      // Un error tardío (fd ya resuelto) también libera la espera: el unlink
+      // posterior es seguro porque el open ya no está pendiente.
+      this.stream.once("error", done);
+      this.stream.destroy();
+    });
+  }
 }
 
 /**
@@ -158,7 +190,9 @@ export class BackupWriter {
       await writeRows((row) => sink.append(row));
       await sink.close();
     } catch (error) {
-      sink.destroy();
+      // destroyAndWait: el fd queda libre antes de relanzar, para que el
+      // llamador pueda borrar el archivo parcial sin carreras.
+      await sink.destroyAndWait();
       throw error;
     }
     return sink.filePath;

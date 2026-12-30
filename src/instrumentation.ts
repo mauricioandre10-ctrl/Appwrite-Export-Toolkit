@@ -53,6 +53,7 @@ export async function register(): Promise<void> {
     logger.info({ dir: getSchedulesDir() }, "Schedules bootstrap completed");
     await logAppwriteConfigSummary();
     await preloadProjectRegistry();
+    await preloadSqlSourceRegistry();
     installShutdownHandlers();
   } catch (err) {
     logger.error(
@@ -108,6 +109,28 @@ async function preloadProjectRegistry(): Promise<void> {
       logger.error({ issues: err.issues }, "Project registry invalid");
     } else {
       logger.error({ err: err instanceof Error ? err.message : String(err) }, "Project registry could not be loaded");
+    }
+  }
+}
+
+/**
+ * Precarga (dispara la carga perezosa) del registro SQL TRINITY al arrancar
+ * para que un `SqlConfigError` sea visible en la consola desde el primer
+ * momento. El resumen ("SQL registry loaded") lo loguea el propio registry —
+ * acá NO se duplica el log. El error se loguea con sus issues pero NUNCA
+ * tumba el arranque (mismo patrón fail-soft que preloadProjectRegistry).
+ */
+async function preloadSqlSourceRegistry(): Promise<void> {
+  const { logger } = await import("@/server/utils/logger");
+  try {
+    const { getSqlSources } = await import("./server/sql/registry");
+    getSqlSources();
+  } catch (err) {
+    const { SqlConfigError } = await import("./server/sql/registry");
+    if (err instanceof SqlConfigError) {
+      logger.error({ issues: err.issues }, "SQL source registry invalid");
+    } else {
+      logger.error({ err: err instanceof Error ? err.message : String(err) }, "SQL source registry could not be loaded");
     }
   }
 }

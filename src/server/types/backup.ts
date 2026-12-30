@@ -1,5 +1,9 @@
-/** Módulos disponibles para exportar/importar en un backup de Appwrite. */
-export type BackupModule = "project" | "auth" | "databases" | "storage";
+/**
+ * Módulos disponibles para exportar/importar en un backup.
+ * `sql` (TRINITY Fase 3) identifica los backups de bases de datos SQL; el
+ * resto corresponden al backup de Appwrite.
+ */
+export type BackupModule = "project" | "auth" | "databases" | "storage" | "sql";
 
 /**
  * Conteo de recursos exportados por tipo.
@@ -18,10 +22,22 @@ export type BackupCounts = {
   providers?: number;
   topics?: number;
   messages?: number;
+  /** TRINITY Fase 3 (backups SQL): cantidad de tablas exportadas. */
+  tables?: number;
+  /** TRINITY Fase 3 (backups SQL): cantidad total de filas exportadas. */
+  rows?: number;
 };
 
 /**
- * Manifiesto que describe un backup completo de Appwrite.
+ * Tipo de backup que describe un manifest (TRINITY Fase 3).
+ * `appwrite` es el histórico; `sql` corresponde a los backups de bases de
+ * datos SQL. Campo OPCIONAL y aditivo: ausente = "appwrite" (retrocompatible,
+ * mismo patrón que `finishedAt`).
+ */
+export type BackupKind = "appwrite" | "sql";
+
+/**
+ * Manifiesto que describe un backup completo (Appwrite o SQL).
  * Contiene metadatos del export, conteos de recursos, orden de restauración y checksums de integridad.
  */
 export type BackupManifest = {
@@ -33,9 +49,14 @@ export type BackupManifest = {
   finishedAt?: string;
   /** Versión de Appwrite de origen (si se pudo determinar). */
   appwriteVersion?: string;
-  /** Endpoint del servidor Appwrite del que se exportó. */
+  /**
+   * Tipo de backup (TRINITY Fase 3). Ausente en backups creados antes de la
+   * Fase 3; los consumidores deben tratarlo como opcional ("appwrite" si falta).
+   */
+  kind?: BackupKind;
+  /** Endpoint del servidor Appwrite del que se exportó (o `mysql://host:port`, `postgres://host:port`, `sqlite:<path>` en backups SQL). */
   endpoint: string;
-  /** ID del proyecto de Appwrite exportado. */
+  /** ID del proyecto de Appwrite exportado (o id de la fuente SQL en backups kind=sql). */
   projectId: string;
   /**
    * Nombre legible del proyecto de Appwrite exportado (resuelto vía el registro

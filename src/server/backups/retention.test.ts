@@ -18,6 +18,7 @@ type ManifestOverrides = {
   finishedAt?: string;
   projectId?: string;
   projectName?: string;
+  kind?: "appwrite" | "sql";
 };
 
 /** Crea un backup falso con manifest mínimo para que sea listable por listBackupSummaries. */
@@ -38,6 +39,9 @@ function makeFakeBackup(outputDir: string, backupId: string, exportedAt: string,
   };
   if (overrides.projectName !== undefined) {
     manifest.projectName = overrides.projectName;
+  }
+  if (overrides.kind !== undefined) {
+    manifest.kind = overrides.kind;
   }
   if (overrides.finishedAt !== undefined) {
     manifest.finishedAt = overrides.finishedAt;
@@ -72,11 +76,11 @@ describe("pruneRetainedBackups", () => {
   }
 
   /** Crea backups del proyecto `projectId` con los minutos dados; devuelve ids del más reciente al más antiguo. */
-  function createBackupsFor(projectId: string, minutesNewestToOldest: number[]): string[] {
+  function createBackupsFor(projectId: string, minutesNewestToOldest: number[], overrides: ManifestOverrides = {}): string[] {
     return minutesNewestToOldest.map((minute) => {
       const date = new Date(Date.UTC(2026, 0, 1, 0, minute, 0));
       const backupId = createBackupId(projectId, date, "all");
-      makeFakeBackup(tempDir, backupId, date.toISOString(), { projectId });
+      makeFakeBackup(tempDir, backupId, date.toISOString(), { projectId, ...overrides });
       return backupId;
     });
   }
@@ -326,6 +330,25 @@ describe("pruneRetainedBackups", () => {
 
     expect(result.removed).not.toContain(corrupt);
     expect(existsSync(path.join(tempDir, corrupt))).toBe(true);
+  });
+
+  // TRINITY F3: los ids numerados de fuentes SQL (SQL_01..24) colisionan con
+  // los de proyectos Appwrite (PROJECT_01..24): la retención agrupa por
+  // kind+projectId y un tipo NUNCA poda backups del otro.
+  it("retención sensible a kind: Appwrite y SQL con el mismo projectId no se podan entre sí", async () => {
+    const appwriteIds = createBackupsFor("01", [10, 9, 8]);
+    const sqlIds = createBackupsFor("01", [7, 6, 5, 4], { kind: "sql" });
+
+    const result = await pruneRetainedBackups(tempDir, 2);
+
+    // Límite 2 POR grupo: 3 appwrite → poda 1; 4 sql → poda 2. Total 3.
+    expect(result.removed).toHaveLength(3);
+    for (const id of [appwriteIds[0], appwriteIds[1], sqlIds[0], sqlIds[1]]) {
+      if (id !== undefined) expect(result.kept).toContain(id);
+    }
+    for (const id of [appwriteIds[2], sqlIds[2], sqlIds[3]]) {
+      if (id !== undefined) expect(result.removed).toContain(id);
+    }
   });
 
   it("ignora entradas sin ID seguro (archivos sueltos, nombres raros)", async () => {

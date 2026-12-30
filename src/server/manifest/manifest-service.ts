@@ -1,4 +1,4 @@
-import type { BackupManifest } from "../types/backup";
+import type { BackupKind, BackupManifest } from "../types/backup";
 
 /**
  * Crea un manifiesto inicial vacío con los metadatos básicos del backup.
@@ -19,6 +19,9 @@ import type { BackupManifest } from "../types/backup";
  * @param input.projectId - ID del proyecto de Appwrite exportado.
  * @param input.appwriteVersion - Versión de Appwrite detectada en el servidor origen (opcional).
  * @param input.projectName - Nombre legible del proyecto (opcional; solo se incluye si viene).
+ * @param input.kind - Tipo de backup (TRINITY Fase 3; opcional. Ausente = "appwrite"
+ *   retrocompatible. Los backups SQL pasan `"sql"` y ajustan modules/restoreOrder
+ *   después de crear el manifest).
  * @returns Objeto `BackupManifest` con los metadatos inicializados y listo para poblar.
  */
 export function createInitialManifest(input: {
@@ -27,6 +30,7 @@ export function createInitialManifest(input: {
   projectId: string;
   appwriteVersion?: string;
   projectName?: string;
+  kind?: BackupKind;
 }): BackupManifest {
   const manifest: BackupManifest = {
     formatVersion: input.formatVersion,
@@ -46,6 +50,10 @@ export function createInitialManifest(input: {
 
   if (input.projectName !== undefined) {
     manifest.projectName = input.projectName;
+  }
+
+  if (input.kind !== undefined) {
+    manifest.kind = input.kind;
   }
 
   return manifest;
