@@ -17,6 +17,7 @@ import { SchedulesPanel } from "@/components/schedules-panel";
 import { BackupWarnings } from "@/components/backup-warnings";
 import { ProjectFilterBar } from "@/components/project-filter-bar";
 import type { ProjectFilterOption } from "@/components/project-filter-bar";
+import { ProjectPill } from "@/components/project-pill";
 import { PasswordInput } from "./password-input";
 import { CsrfTokenInput } from "./csrf-token";
 import { BatchDeleteBar } from "./batch-delete-bar";
@@ -716,18 +717,6 @@ function distinctProjects(backups: BackupSummary[]): ProjectFilterOption[] {
     }
   }
   return Array.from(projects.values());
-}
-
-/** Pill de identidad de proyecto: nombre legible con acento ámbar (proyectos = ámbar en el AppBar). */
-function ProjectPill({ name }: { name: string }) {
-  return (
-    <span
-      title={name}
-      className="inline-flex max-w-full min-w-0 items-center truncate rounded-full border border-amber-300/30 bg-amber-300/10 px-2.5 py-1 text-xs font-bold text-amber-200"
-    >
-      {name}
-    </span>
-  );
 }
 
 /** Lista historial de backups con acciones de descargar, validar y eliminar por cada uno. */

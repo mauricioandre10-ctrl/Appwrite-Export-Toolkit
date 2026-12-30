@@ -6,8 +6,8 @@ import { validateCsrfToken, getCsrfTokenFromRequest } from "@/server/auth/csrf";
 import { isSessionRateLimited, recordSessionRequest } from "@/server/auth/rate-limit";
 import { createJob, createJobId, updateJob } from "@/server/import/progress-store";
 import { acquireLock, releaseLock } from "@/server/schedules/lock";
+import { isMultiProjectSchedule, runScheduledExport } from "@/server/schedules/schedule-runner";
 import { appendRun } from "@/server/schedules/storage";
-import { runScheduledExport } from "@/server/schedules/schedule-runner";
 import { setCurrentJob } from "@/server/schedules/running-jobs";
 import { logApiRejection } from "@/server/utils/api-rejection";
 import { logger } from "@/server/utils/logger";
@@ -62,6 +62,37 @@ export async function POST(request: Request, context: RouteContext): Promise<Nex
     return NextResponse.json(
       { error: "Schedule is already running" },
       { status: 409 },
+    );
+  }
+
+  // TRINITY Fase 2: en modo multi-proyecto NO hay un único job del run (cada
+  // proyecto tiene el suyo), así que no se pre-asigna jobId ni se escribe el
+  // placeholder: el runner los gestiona. La respuesta 202 no lleva jobId.
+  if (isMultiProjectSchedule(schedule)) {
+    void (async () => {
+      try {
+        const result = await runScheduledExport(schedule, "manual");
+        logger.info(
+          { id, success: result.success, errorMessage: result.errorMessage },
+          "Manual multi-project schedule run finished",
+        );
+      } catch (err) {
+        logger.error(
+          { id, err: err instanceof Error ? err.message : String(err) },
+          "Manual multi-project schedule run crashed",
+        );
+      } finally {
+        releaseLock(id);
+      }
+    })();
+
+    return NextResponse.json(
+      {
+        status: "triggered",
+        scheduleId: id,
+        message: "Ejecución multi-proyecto iniciada",
+      },
+      { status: 202 },
     );
   }
 

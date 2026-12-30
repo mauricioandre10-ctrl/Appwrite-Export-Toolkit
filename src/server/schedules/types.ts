@@ -20,6 +20,25 @@ export const scheduleRunTriggerSchema = z.enum(["manual", "scheduled"]);
 /** Tipo de activación que disparó la ejecución: manual o por cron programado. */
 export type ScheduleRunTrigger = z.infer<typeof scheduleRunTriggerSchema>;
 
+/** Cantidad máxima de proyectos que puede dirigirse desde un solo schedule. */
+export const MAX_PROJECT_IDS = 24;
+
+/** Valor por defecto del espaciado (en segundos) entre proyectos de un tick multi-proyecto. */
+export const DEFAULT_STAGGER_SECONDS = 30;
+
+/** Esquema Zod para el resultado de un proyecto individual dentro de un run multi-proyecto. */
+export const scheduleRunProjectSchema = z.object({
+  projectId: z.string().min(1),
+  name: z.string().optional(),
+  status: z.enum(["success", "failed"]),
+  jobId: z.string().optional(),
+  backupId: z.string().optional(),
+  durationMs: z.number().int().nonnegative().optional(),
+  errorMessage: z.string().optional(),
+});
+/** Resultado de un proyecto individual dentro de un run multi-proyecto (Fase 2 TRINITY). */
+export type ScheduleRunProject = z.infer<typeof scheduleRunProjectSchema>;
+
 /** Esquema Zod para un registro individual de ejecución de un backup programado. */
 export const scheduleRunSchema = z.object({
   ranAt: z.string().min(1),
@@ -29,6 +48,9 @@ export const scheduleRunSchema = z.object({
   jobId: z.string().optional(),
   durationMs: z.number().int().nonnegative().optional(),
   errorMessage: z.string().optional(),
+  // TRINITY Fase 2: detalle por proyecto en runs multi-proyecto (opcional;
+  // los runs viejos sin el campo siguen parseando).
+  projects: z.array(scheduleRunProjectSchema).max(MAX_PROJECT_IDS).optional(),
 });
 /** Registro de una ejecución individual de un backup programado. */
 export type ScheduleRun = z.infer<typeof scheduleRunSchema>;
@@ -48,6 +70,10 @@ export const scheduleSchema = z.object({
   lastRunStatus: scheduleRunStatusSchema.optional(),
   lastRunJobId: z.string().optional(),
   history: z.array(scheduleRunSchema).max(50).default([]),
+  // TRINITY Fase 2: proyectos dirigidos (opcional; ausente/vacío = comportamiento
+  // legacy exacto) y espaciado entre proyectos del mismo tick.
+  projectIds: z.array(z.string().min(1)).max(MAX_PROJECT_IDS).optional(),
+  staggerSeconds: z.number().int().min(0).max(300).optional(),
 });
 /** Un backup programado completo con su configuración, estado y historial de ejecuciones. */
 export type Schedule = z.infer<typeof scheduleSchema>;
@@ -60,6 +86,8 @@ export const scheduleInputSchema = z.object({
   module: scheduleModuleSchema.default("all"),
   target: scheduleTargetSchema.default("source"),
   enabled: z.boolean().default(true),
+  projectIds: z.array(z.string().min(1)).max(MAX_PROJECT_IDS).optional(),
+  staggerSeconds: z.number().int().min(0).max(300).optional(),
 });
 /** Datos de entrada para crear un nuevo backup programado. */
 export type ScheduleInput = z.infer<typeof scheduleInputSchema>;
@@ -73,6 +101,8 @@ export const schedulePatchSchema = z
     module: scheduleModuleSchema.optional(),
     target: scheduleTargetSchema.optional(),
     enabled: z.boolean().optional(),
+    projectIds: z.array(z.string().min(1)).max(MAX_PROJECT_IDS).optional(),
+    staggerSeconds: z.number().int().min(0).max(300).optional(),
   })
   .strict();
 /** Campos actualizables de un backup programado (todos opcionales). */
@@ -96,6 +126,8 @@ export type ScheduleSummary = Pick<
   | "lastRunAt"
   | "lastRunStatus"
   | "lastRunJobId"
+  | "projectIds"
+  | "staggerSeconds"
 >;
 
 /** Cantidad máxima de registros de ejecución que se conservan en el historial de un schedule. */

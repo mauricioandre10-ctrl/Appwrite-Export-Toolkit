@@ -5,9 +5,10 @@ import { NextResponse } from "next/server";
 import { isValidSessionToken, sessionCookieName } from "@/server/auth/session";
 import { validateCsrfToken, getCsrfTokenFromRequest } from "@/server/auth/csrf";
 import { isSessionRateLimited, recordSessionRequest } from "@/server/auth/rate-limit";
+import { validateScheduleProjectIds } from "@/server/schedules/project-ids";
 import { deleteSchedule, getSchedule, updateSchedule } from "@/server/schedules/storage";
 import { refreshAfterPatch, unregister } from "@/server/schedules/scheduler-engine";
-import { schedulePatchSchema } from "@/server/schedules/types";
+import { schedulePatchSchema, type SchedulePatch } from "@/server/schedules/types";
 import { logApiRejection } from "@/server/utils/api-rejection";
 import { logger } from "@/server/utils/logger";
 
@@ -78,6 +79,19 @@ export async function PATCH(request: Request, context: RouteContext): Promise<Ne
     );
   }
 
+  // TRINITY Fase 2: projectIds deduplicados y validados contra el registro
+  // (400 por id desconocido; 503 si la configuración de proyectos está rota).
+  const projectIdsCheck = validateScheduleProjectIds(parsed.data.projectIds);
+  if (!projectIdsCheck.ok) {
+    logApiRejection("PATCH /api/schedules/[id]", projectIdsCheck.status);
+    return NextResponse.json(projectIdsCheck.body, { status: projectIdsCheck.status });
+  }
+
+  let patch: SchedulePatch = parsed.data;
+  if (projectIdsCheck.projectIds !== undefined) {
+    patch = { ...parsed.data, projectIds: projectIdsCheck.projectIds };
+  }
+
   const nextCron = parsed.data.cronExpression ?? existing.cronExpression;
   const nextTz = parsed.data.timezone ?? existing.timezone;
   const cronError = validateCron(nextCron, nextTz);
@@ -88,7 +102,7 @@ export async function PATCH(request: Request, context: RouteContext): Promise<Ne
     );
   }
 
-  const updated = updateSchedule(id, parsed.data);
+  const updated = updateSchedule(id, patch);
   if (updated === null) {
     return NextResponse.json({ error: "Failed to update schedule" }, { status: 500 });
   }

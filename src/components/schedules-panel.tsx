@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 
-import { ScheduleCard, type ScheduleViewModel } from "./schedule-card";
+import { ScheduleCard, type ScheduleRunProject, type ScheduleViewModel } from "./schedule-card";
 import { ScheduleFormDialog, type ScheduleFormValues } from "./schedule-form-dialog";
 import { toFriendlyApiError } from "@/components/api-error";
 
@@ -21,6 +21,10 @@ type ApiSchedule = {
   module: "all" | "auth" | "databases" | "storage";
   target: "source" | "target";
   enabled: boolean;
+  /** Multi-proyecto (Fase 2): ausente o vacío = proyecto default por env. */
+  projectIds?: string[];
+  /** Segundos de espera entre respaldos de proyectos (solo con ≥2 proyectos). */
+  staggerSeconds?: number;
   createdAt: string;
   updatedAt: string;
   lastRunAt?: string;
@@ -37,6 +41,8 @@ type ApiSchedule = {
     durationMs?: number;
     errorMessage?: string;
     jobId?: string;
+    /** Detalle por proyecto en runs multi-proyecto; ausente = run único. */
+    projects?: ScheduleRunProject[];
   }>;
 };
 
@@ -61,6 +67,8 @@ function toViewModel(s: ApiSchedule): ScheduleViewModel {
     module: s.module,
     target: s.target,
     enabled: s.enabled,
+    projectIds: s.projectIds,
+    staggerSeconds: s.staggerSeconds,
     lastRunAt: s.lastRunAt,
     lastRunStatus: s.lastRunStatus,
     lastRunTrigger: s.lastRunTrigger,
@@ -373,6 +381,8 @@ export function SchedulesPanel() {
           module: editing.module as ScheduleFormValues["module"],
           target: editing.target as ScheduleFormValues["target"],
           enabled: editing.enabled,
+          projectIds: editing.projectIds,
+          staggerSeconds: editing.staggerSeconds,
         }
       : undefined;
 

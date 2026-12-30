@@ -5,7 +5,8 @@ import { useRouter } from "next/navigation";
 
 import { toFriendlyApiError } from "@/components/api-error";
 import { BatchProgress, getPhaseInfo, type BatchRow } from "@/components/batch-progress";
-import { ProjectPicker, type ProjectOption } from "@/components/project-picker";
+import { ProjectPicker } from "@/components/project-picker";
+import { useProjects } from "@/components/use-projects";
 
 type JobProgress = {
   jobId: string;
@@ -99,8 +100,11 @@ export function ExportPanel({ configError }: { configError: string | null }) {
   const [progress, setProgress] = useState<JobProgress | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [selectedModule, setSelectedModule] = useState<string>("all");
-  const [projects, setProjects] = useState<ProjectOption[]>([]);
-  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const { projects } = useProjects();
+  // null = el usuario todavía no tocó la selección: vale "todos los proyectos"
+  // (default del batch). Evita un effect que sincronice state con el fetch.
+  const [selectedIdsOverride, setSelectedIdsOverride] = useState<string[] | null>(null);
+  const selectedIds = selectedIdsOverride ?? projects.map((project) => project.id);
   const [batchRunning, setBatchRunning] = useState(false);
   const [batchRows, setBatchRows] = useState<BatchRow[] | null>(null);
   const [batchSummary, setBatchSummary] = useState<BatchSummaryState | null>(null);
@@ -116,27 +120,9 @@ export function ExportPanel({ configError }: { configError: string | null }) {
   const multiProject = projects.length >= 2;
   const busy = loading || batchRunning;
 
-  // Registro de proyectos en SILENCIO: si falla o no hay proyectos, el panel
-  // queda exactamente como hoy (export único del proyecto default por env).
-  useEffect(() => {
-    let cancelled = false;
-    async function loadProjects() {
-      try {
-        const res = await fetch("/api/projects", { credentials: "same-origin", cache: "no-store" });
-        if (!res.ok) return;
-        const data = (await res.json()) as { projects: ProjectOption[] };
-        if (cancelled) return;
-        setProjects(data.projects);
-        setSelectedIds(data.projects.map((project) => project.id));
-      } catch {
-        // Silencioso: comportamiento legacy intacto.
-      }
-    }
-    void loadProjects();
-    return () => {
-      cancelled = true;
-    };
-  }, []);
+  // El registro llega en silencio vía useProjects: si falla o no hay proyectos,
+  // `projects` queda en [] y el panel se comporta exactamente como hoy
+  // (export único del proyecto default por env).
 
   // Cierre total de streams al desmontar (legacy + todos los hijos del batch).
   useEffect(() => {
@@ -300,17 +286,18 @@ export function ExportPanel({ configError }: { configError: string | null }) {
   }
 
   function toggleProject(id: string) {
-    setSelectedIds((prev) =>
-      prev.includes(id) ? prev.filter((existing) => existing !== id) : [...prev, id],
-    );
+    setSelectedIdsOverride((prev) => {
+      const current = prev ?? projects.map((project) => project.id);
+      return current.includes(id) ? current.filter((existing) => existing !== id) : [...current, id];
+    });
   }
 
   function selectAllProjects() {
-    setSelectedIds(projects.map((project) => project.id));
+    setSelectedIdsOverride(projects.map((project) => project.id));
   }
 
   function clearProjects() {
-    setSelectedIds([]);
+    setSelectedIdsOverride([]);
   }
 
   const isFailed = errorMsg !== null;

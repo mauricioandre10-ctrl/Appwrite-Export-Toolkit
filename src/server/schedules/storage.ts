@@ -98,6 +98,8 @@ function toSummary(schedule: Schedule): ScheduleSummary {
     lastRunAt: schedule.lastRunAt,
     lastRunStatus: schedule.lastRunStatus,
     lastRunJobId: schedule.lastRunJobId,
+    projectIds: schedule.projectIds,
+    staggerSeconds: schedule.staggerSeconds,
   };
 }
 
@@ -190,6 +192,14 @@ export function createSchedule(input: ScheduleInput): Schedule {
     updatedAt: now,
     history: [],
   };
+  // TRINITY Fase 2: solo se escriben los campos multi-proyecto si el cliente
+  // los envió; los schedules legacy quedan con archivos idénticos a siempre.
+  if (input.projectIds !== undefined) {
+    schedule.projectIds = input.projectIds;
+  }
+  if (input.staggerSeconds !== undefined) {
+    schedule.staggerSeconds = input.staggerSeconds;
+  }
 
   return persistSchedule(schedule);
 }
@@ -216,6 +226,14 @@ export function updateSchedule(id: string, patch: SchedulePatch): Schedule | nul
     enabled: patch.enabled ?? current.enabled,
     updatedAt: new Date().toISOString(),
   };
+  // TRINITY Fase 2: `[]` en el patch limpia los proyectos (vuelve al modo
+  // legacy); `undefined` conserva los actuales.
+  if (patch.projectIds !== undefined) {
+    next.projectIds = patch.projectIds;
+  }
+  if (patch.staggerSeconds !== undefined) {
+    next.staggerSeconds = patch.staggerSeconds;
+  }
 
   return persistSchedule(next);
 }

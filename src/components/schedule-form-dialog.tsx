@@ -2,7 +2,9 @@
 
 import { useEffect, useRef, useState } from "react";
 
+import { ProjectPicker } from "./project-picker";
 import { ScheduleCronInput } from "./schedule-cron-input";
+import { useProjects } from "./use-projects";
 
 /** Valores del formulario para crear o editar un schedule de backups. */
 export type ScheduleFormValues = {
@@ -12,6 +14,14 @@ export type ScheduleFormValues = {
   module: "all" | "auth" | "databases" | "storage";
   target: "source" | "target";
   enabled: boolean;
+  /**
+   * Proyectos a respaldar (contrato multi-proyecto del backend). Si falta o
+   * viene vacío, el schedule usa el proyecto default por env: comportamiento
+   * legacy, idéntico al de antes de la Fase 2.
+   */
+  projectIds?: string[] | undefined;
+  /** Segundos de espera entre respaldos de un proyecto y el siguiente (0–300). Solo aplica con ≥2 proyectos. */
+  staggerSeconds?: number | undefined;
 };
 
 const MODULES: Array<{ value: ScheduleFormValues["module"]; label: string }> = [
@@ -35,6 +45,10 @@ const TARGETS: Array<{ value: ScheduleFormValues["target"]; label: string; hint:
     detail: "Usa las variables APPWRITE_TARGET_ENDPOINT, APPWRITE_TARGET_PROJECT_ID y APPWRITE_TARGET_API_KEY. Esto programa exports de la instancia destino, normalmente la copia restaurada. Solo útil si quieres monitorear/copiar el destino periódicamente.",
   },
 ];
+
+/** Opciones de espaciado entre proyectos (stagger) del plan 9.4. */
+const STAGGER_OPTIONS: number[] = [0, 30, 60, 120];
+const DEFAULT_STAGGER_SECONDS = 30;
 
 const DEFAULT_TIMEZONES = [
   "UTC",
@@ -92,6 +106,13 @@ export function ScheduleFormDialog({ open, initial, onClose, onSubmit, mode }: P
   const [error, setError] = useState<string | null>(null);
   const panelRef = useRef<HTMLDivElement | null>(null);
 
+  // Selección multi-proyecto (Fase 2 / plan 9.4). Default VACÍO: sin selección
+  // el schedule usa el proyecto default por env (comportamiento legacy seguro).
+  // A diferencia del export manual, acá NO se preselecciona todo.
+  const [selectedProjectIds, setSelectedProjectIds] = useState<string[]>(() => initial?.projectIds ?? []);
+  const [staggerSeconds, setStaggerSeconds] = useState<number>(initial?.staggerSeconds ?? DEFAULT_STAGGER_SECONDS);
+  const { projects } = useProjects();
+
   // A11y: foco al panel al abrir y devolución del foco al elemento previo al cerrar.
   useEffect(() => {
     if (!open) return;
@@ -114,12 +135,37 @@ export function ScheduleFormDialog({ open, initial, onClose, onSubmit, mode }: P
 
   if (!open) return null;
 
+  function toggleProject(id: string) {
+    setSelectedProjectIds((prev) =>
+      prev.includes(id) ? prev.filter((existing) => existing !== id) : [...prev, id],
+    );
+  }
+
+  function selectAllProjects() {
+    setSelectedProjectIds(projects.map((project) => project.id));
+  }
+
+  function clearProjects() {
+    setSelectedProjectIds([]);
+  }
+
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     setSubmitting(true);
     setError(null);
     try {
-      await onSubmit(values);
+      // Los campos multi-proyecto solo se mandan cuando aplican: con 0
+      // seleccionados el payload es IDÉNTICO al legacy (sin projectIds ni
+      // staggerSeconds); con target "target" los proyectos no aplican
+      // (respaldan el origen, no el servicio destino).
+      const payload: ScheduleFormValues = { ...values };
+      if (values.target === "source" && selectedProjectIds.length > 0) {
+        payload.projectIds = [...selectedProjectIds];
+        if (selectedProjectIds.length >= 2) {
+          payload.staggerSeconds = staggerSeconds;
+        }
+      }
+      await onSubmit(payload);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Error desconocido");
     } finally {
@@ -231,6 +277,49 @@ export function ScheduleFormDialog({ open, initial, onClose, onSubmit, mode }: P
               </p>
             </label>
           </div>
+
+          {/* Sección Proyectos: solo con ≥1 proyecto registrado y target "source"
+              (los proyectos aplican al origen, no al servicio destino). Con el
+              registro caído o vacío el form queda idéntico al de antes. */}
+          {projects.length >= 1 && values.target === "source" ? (
+            <div className="rounded-2xl border border-white/10 bg-slate-950/40 p-4">
+              <ProjectPicker
+                projects={projects}
+                selected={selectedProjectIds}
+                onToggle={toggleProject}
+                onSelectAll={selectAllProjects}
+                onClear={clearProjects}
+                disabled={submitting}
+              />
+              <p className="mt-3 text-[11px] leading-relaxed text-slate-500">
+                Sin selección: el schedule respalda el proyecto default (env), como siempre. Elegí uno o más
+                proyectos para respaldarlos por separado.
+              </p>
+
+              {selectedProjectIds.length >= 2 ? (
+                <label className="mt-4 block">
+                  <span className="text-xs font-semibold tracking-wider text-slate-400 uppercase">
+                    Espaciado entre proyectos
+                  </span>
+                  <select
+                    value={staggerSeconds}
+                    onChange={(e) => setStaggerSeconds(Number(e.target.value))}
+                    className="mt-1.5 min-h-11 w-full rounded-2xl border border-white/10 bg-slate-950/70 px-4 py-3 text-white outline-none transition focus:border-violet-300/60"
+                  >
+                    {STAGGER_OPTIONS.map((seconds) => (
+                      <option key={seconds} value={seconds}>
+                        {seconds === 0 ? "Sin espera (0s)" : `${seconds}s`}
+                      </option>
+                    ))}
+                  </select>
+                  <p className="mt-1 text-[11px] leading-relaxed text-slate-500">
+                    Los proyectos se respaldan uno por uno, con este intervalo entre cada uno, para no saturar
+                    Appwrite.
+                  </p>
+                </label>
+              ) : null}
+            </div>
+          ) : null}
 
           <label className="flex items-center gap-3">
             <input

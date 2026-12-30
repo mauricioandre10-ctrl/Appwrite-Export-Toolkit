@@ -6,11 +6,13 @@ import {
   type BackupExportSummary,
   type ExportSelection,
 } from "../exporters/export-orchestrator";
-import { cleanupOldJobs, completeJob, createJob, createJobId, updateJob } from "../import/progress-store";
+import { runJobExecution } from "../jobs/job-streamer";
+import { cleanupOldJobs, completeJob, createJob, createJobId, getJob, updateJob, type JobProgress } from "../import/progress-store";
+import { getProject } from "../projects/registry";
 import { logger } from "../utils/logger";
 import { clearCurrentJob, setCurrentJob } from "./running-jobs";
 import { appendRun, getSchedule } from "./storage";
-import type { Schedule, ScheduleRun, ScheduleRunTrigger } from "./types";
+import { DEFAULT_STAGGER_SECONDS, type Schedule, type ScheduleRun, type ScheduleRunProject, type ScheduleRunTrigger } from "./types";
 
 /**
  * Tipo que representa el resultado de ejecutar un export programado.
@@ -37,8 +39,15 @@ export type RunOptions = {
    * Si se proporciona, el runner no asignará un nuevo jobId; usará este y saltará
    * la escritura inicial del placeholder en el historial (el caller ya lo escribió).
    * Útil cuando el caller quiere mostrar el jobId al cliente inmediatamente antes de que inicie la ejecución.
+   * NO se usa en el modo multi-proyecto (cada proyecto tiene su propio job).
    */
   preAllocatedJobId?: string;
+  /**
+   * TRINITY Fase 2 (solo modo multi-proyecto): duración del espaciado entre
+   * proyectos, en milisegundos. Inyectable para tests; el valor por defecto
+   * usa `setTimeout`. Se ignora en la ruta legacy.
+   */
+  sleep?: (ms: number) => Promise<void>;
 };
 
 function resolveConfig(target: Schedule["target"]): ReturnType<typeof loadAppwriteConfig> {
@@ -122,6 +131,204 @@ function buildFinalRun(
   return run;
 }
 
+/** Sleep por defecto entre proyectos del modo multi (testeable vía `RunOptions.sleep`). */
+function defaultSleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Indica si un schedule usa el modo multi-proyecto (TRINITY Fase 2): solo
+ * aplica a schedules con destino "source" y `projectIds` no vacío.
+ * Ausente o vacío = comportamiento legacy exacto.
+ */
+export function isMultiProjectSchedule(schedule: Pick<Schedule, "target" | "projectIds">): boolean {
+  return schedule.target === "source" && (schedule.projectIds?.length ?? 0) > 0;
+}
+
+/** Extrae `backupId` de un resultado de export desde `unknown` (narrowing defensivo). */
+function readBackupId(result: unknown): string | undefined {
+  if (typeof result !== "object" || result === null) return undefined;
+  const backupId = (result as { backupId?: unknown }).backupId;
+  return typeof backupId === "string" && backupId.length > 0 ? backupId : undefined;
+}
+
+/**
+ * Resuelve el nombre legible de un proyecto para el historial. Si el registro
+ * de proyectos está roto (ProjectConfigError) o el proyecto no existe, se omite
+ * el nombre: el historial no debe fallar por cosmética.
+ */
+function readProjectName(projectId: string): string | undefined {
+  try {
+    return getProject(projectId)?.name;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Ejecuta un schedule multi-proyecto (TRINITY Fase 2): un export SECUENCIAL
+ * por cada `projectId` (nunca en paralelo, para no saturar Appwrite), con
+ * espaciado (`staggerSeconds`, default 30s) ENTRE proyectos — nunca después
+ * del último. Un proyecto que falla NO detiene a los demás.
+ *
+ * Contrato del run final (ver types.ts):
+ * - `projects[]`: una entrada por proyecto (status success/failed, jobId,
+ *   backupId, durationMs y errorMessage por proyecto).
+ * - Status top-level "success" solo si TODOS los proyectos tuvieron éxito.
+ * - `errorMessage` top-level: resumen en español ("N de M proyectos falló(n); ver detalle").
+ * - `jobId` top-level: el del ÚLTIMO job ejecutado.
+ * - `durationMs`: total del tick.
+ *
+ * El placeholder inicial NO lleva jobId top-level: en este modo no existe un
+ * único job del run (cada proyecto tiene el suyo); eso queda documentado aquí
+ * porque {@link buildPlaceholderRun} lo admite.
+ *
+ * `options.preAllocatedJobId` se IGNORA en este modo (no hay un único job).
+ */
+async function runMultiProjectExport(
+  effective: Schedule,
+  trigger: ScheduleRunTrigger,
+  options: RunOptions,
+): Promise<ScheduleRunResult> {
+  const projectIds = effective.projectIds ?? [];
+  const staggerMs = (effective.staggerSeconds ?? DEFAULT_STAGGER_SECONDS) * 1000;
+  const sleep = options.sleep ?? defaultSleep;
+
+  const startedAt = new Date();
+  appendRun(effective.id, buildPlaceholderRun(startedAt, trigger));
+
+  logger.info(
+    { id: effective.id, name: effective.name, module: effective.module, projectIds, staggerSeconds: effective.staggerSeconds ?? DEFAULT_STAGGER_SECONDS, trigger },
+    "Running multi-project scheduled export",
+  );
+
+  try {
+    const projects: NonNullable<ScheduleRun["projects"]> = [];
+    let failedCount = 0;
+    let lastJobId: string | undefined;
+
+    for (let index = 0; index < projectIds.length; index += 1) {
+      const projectId = projectIds[index];
+      if (projectId === undefined) continue; // noUncheckedIndexedAccess
+
+      // Espaciado ENTRE proyectos (nunca después del último).
+      if (index > 0) {
+        await sleep(staggerMs);
+      }
+
+      const projectStartedAt = Date.now();
+      let jobId: string | undefined;
+      let infraError: string | undefined;
+
+      try {
+        jobId = await createJobId("export");
+        lastJobId = jobId;
+        // La card observa el progreso del proyecto actual: setCurrentJob
+        // apunta ANTES de cada proyecto al job que va a correr.
+        setCurrentJob(effective.id, jobId);
+        const created = await createJob(jobId, "export");
+        // Estado "pending" a propósito: runJobExecution solo ejecuta jobs
+        // pending y él mismo los pasa a "running" (evita doble ejecución).
+        await updateJob(jobId, {
+          module: effective.module,
+          projectRef: projectId,
+          detail: `${trigger === "manual" ? "Manual run" : "Scheduled run"} de "${effective.name}" — proyecto ${projectId}`,
+        });
+
+        logger.info({ id: effective.id, projectId, jobId }, "Schedule project started");
+
+        const job: JobProgress = { ...created, module: effective.module, projectRef: projectId };
+        try {
+          await runJobExecution(job);
+        } catch {
+          // runJobExecution ya escribió el estado terminal en el archivo del
+          // job (completeJob); el error se lee de ahí al armar la entrada.
+        }
+      } catch (err) {
+        infraError = err instanceof Error ? err.message : String(err);
+      }
+
+      const finished = jobId !== undefined ? await getJob(jobId) : undefined;
+      const ok = finished?.status === "completed" && readExportStatus(finished?.result) !== "failed";
+      const durationMs = Date.now() - projectStartedAt;
+      const errorMessage = infraError ?? finished?.error;
+
+      const entry: ScheduleRunProject = {
+        projectId,
+        status: ok ? "success" : "failed",
+        durationMs,
+      };
+      const name = readProjectName(projectId);
+      if (name !== undefined) entry.name = name;
+      if (jobId !== undefined) entry.jobId = jobId;
+      const backupId = readBackupId(finished?.result);
+      if (backupId !== undefined) entry.backupId = backupId;
+      if (errorMessage !== undefined) entry.errorMessage = errorMessage;
+      projects.push(entry);
+
+      if (ok) {
+        logger.info({ id: effective.id, projectId, jobId, durationMs }, "Schedule project finished");
+      } else {
+        failedCount += 1;
+        logger.error(
+          { id: effective.id, projectId, jobId, err: errorMessage, durationMs },
+          "Schedule project failed",
+        );
+      }
+    }
+
+    const finishedAt = new Date();
+    const allOk = failedCount === 0;
+    const errorMessage = allOk
+      ? undefined
+      : `${String(failedCount)} de ${String(projectIds.length)} proyectos ${failedCount === 1 ? "falló" : "fallaron"}; ver detalle`;
+
+    const finalRun: ScheduleRun = {
+      ranAt: startedAt.toISOString(),
+      finishedAt: finishedAt.toISOString(),
+      status: allOk ? "success" : "failed",
+      trigger,
+      durationMs: finishedAt.getTime() - startedAt.getTime(),
+      projects,
+    };
+    if (lastJobId !== undefined) {
+      finalRun.jobId = lastJobId;
+    }
+    if (errorMessage !== undefined) {
+      finalRun.errorMessage = errorMessage;
+    }
+    appendRun(effective.id, finalRun);
+
+    if (allOk) {
+      logger.info(
+        { id: effective.id, name: effective.name, status: "success", projects: projects.length, durationMs: finalRun.durationMs, jobId: lastJobId, trigger },
+        "Multi-project schedule run finished",
+      );
+    } else {
+      logger.error(
+        { id: effective.id, name: effective.name, status: "failed", failed: failedCount, projects: projects.length, durationMs: finalRun.durationMs, jobId: lastJobId, trigger },
+        "Multi-project schedule run finished with failures",
+      );
+    }
+
+    const result: ScheduleRunResult = {
+      success: allOk,
+      jobId: lastJobId ?? "",
+      trigger,
+    };
+    if (errorMessage !== undefined) {
+      result.errorMessage = errorMessage;
+    }
+    return result;
+  } finally {
+    clearCurrentJob(effective.id);
+    // A18: acotar el crecimiento de .jobs/ al final de cada run.
+    void cleanupOldJobs().catch((err: unknown) => {
+      logger.warn({ err: err instanceof Error ? err.message : String(err) }, "cleanupOldJobs failed");
+    });
+  }
+}
+
 /**
  * Ejecuta un export programado o manual de Appwrite.
  * Maneja todo el ciclo de vida: creación del job, exportación, registro en historial y limpieza.
@@ -139,6 +346,12 @@ export async function runScheduledExport(
   // Re-read the schedule in case it was edited between trigger and execution.
   const current = getSchedule(schedule.id);
   const effective: Schedule = current ?? schedule;
+
+  // TRINITY Fase 2: modo multi-proyecto SOLO para destino "source" con
+  // projectIds no vacío; cualquier otro caso sigue la ruta legacy intacta.
+  if (isMultiProjectSchedule(effective)) {
+    return runMultiProjectExport(effective, trigger, options);
+  }
 
   const startedAt = new Date();
   const jobId = options.preAllocatedJobId ?? (await createJobId("export"));

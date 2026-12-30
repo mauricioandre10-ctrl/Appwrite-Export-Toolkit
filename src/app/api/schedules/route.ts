@@ -7,8 +7,9 @@ import { validateCsrfToken, getCsrfTokenFromRequest } from "@/server/auth/csrf";
 import { isSessionRateLimited, recordSessionRequest } from "@/server/auth/rate-limit";
 import { getNextRun, register as registerSchedule } from "@/server/schedules/scheduler-engine";
 import { getCurrentJob } from "@/server/schedules/running-jobs";
+import { validateScheduleProjectIds } from "@/server/schedules/project-ids";
 import { createSchedule, getSchedule, listScheduleSummaries } from "@/server/schedules/storage";
-import { scheduleInputSchema, type Schedule, type ScheduleSummary } from "@/server/schedules/types";
+import { scheduleInputSchema, type Schedule, type ScheduleInput, type ScheduleSummary } from "@/server/schedules/types";
 import { logApiRejection } from "@/server/utils/api-rejection";
 
 export const dynamic = "force-dynamic";
@@ -33,6 +34,8 @@ function toEnrichedSummary(schedule: Schedule): ScheduleSummaryWithNext {
     lastRunAt: schedule.lastRunAt,
     lastRunStatus: schedule.lastRunStatus,
     lastRunJobId: schedule.lastRunJobId,
+    projectIds: schedule.projectIds,
+    staggerSeconds: schedule.staggerSeconds,
     nextRunAt: next,
     currentRunJobId: getCurrentJob(schedule.id),
   };
@@ -92,10 +95,12 @@ export async function GET(): Promise<NextResponse> {
  * @errors
  * - `400` si el body no es JSON válido o no pasa la validación del schema.
  * - `400` si la expresión cron o timezone son inválidas.
+ * - `400` si `projectIds` contiene un proyecto desconocido (TRINITY Fase 2).
  * - `401` si no hay sesión válida.
  * - `403` si falla la validación CSRF.
  * - `429` si la sesión excedió el rate limit de requests.
  * - `500` si el registro en el motor de schedules falla.
+ * - `503` si la configuración de proyectos del registro es inválida (TRINITY Fase 2).
  */
 export async function POST(request: Request): Promise<NextResponse> {
   const cookieStore = await cookies();
@@ -145,7 +150,20 @@ export async function POST(request: Request): Promise<NextResponse> {
     );
   }
 
-  const created = createSchedule(parsed.data);
+  // TRINITY Fase 2: projectIds deduplicados y validados contra el registro
+  // (400 por id desconocido; 503 si la configuración de proyectos está rota).
+  const projectIdsCheck = validateScheduleProjectIds(parsed.data.projectIds);
+  if (!projectIdsCheck.ok) {
+    logApiRejection("POST /api/schedules", projectIdsCheck.status);
+    return NextResponse.json(projectIdsCheck.body, { status: projectIdsCheck.status });
+  }
+
+  let createInput: ScheduleInput = parsed.data;
+  if (projectIdsCheck.projectIds !== undefined) {
+    createInput = { ...parsed.data, projectIds: projectIdsCheck.projectIds };
+  }
+
+  const created = createSchedule(createInput);
 
   if (created.enabled) {
     const ok = registerSchedule(created);

@@ -2,8 +2,24 @@
 
 import { useCallback, useEffect, useState } from "react";
 
+import { ProjectPill } from "./project-pill";
 import { ScheduleStatusBadge } from "./schedule-status-badge";
 import { TriggerBadge } from "./trigger-badge";
+
+/**
+ * Resultado por proyecto de una ejecución multi-proyecto (Fase 2 / plan 9.4).
+ * Tipo local tolerante: el backend puede agregar campos y `status` puede venir
+ * con cualquier string; la UI solo distingue "failed" del resto.
+ */
+export type ScheduleRunProject = {
+  projectId: string;
+  name?: string | undefined;
+  status?: string | undefined;
+  jobId?: string | undefined;
+  backupId?: string | undefined;
+  durationMs?: number | undefined;
+  errorMessage?: string | undefined;
+};
 
 /** Vista de un schedule programado, incluyendo estado, historial y datos de ejecución en vivo. */
 export type ScheduleViewModel = {
@@ -14,6 +30,10 @@ export type ScheduleViewModel = {
   module: string;
   target: string;
   enabled: boolean;
+  /** Proyectos del schedule; ausente o vacío = proyecto default por env (legacy). */
+  projectIds?: string[] | undefined;
+  /** Intervalo entre respaldos de proyectos (segundos); solo con ≥2 proyectos. */
+  staggerSeconds?: number | undefined;
   lastRunAt?: string | undefined;
   lastRunStatus?: string | undefined;
   lastRunTrigger?: string | undefined;
@@ -28,6 +48,8 @@ export type ScheduleViewModel = {
     durationMs?: number | undefined;
     errorMessage?: string | undefined;
     jobId?: string | undefined;
+    /** Detalle por proyecto en ejecuciones multi-proyecto; ausente = run único (legacy). */
+    projects?: ScheduleRunProject[] | undefined;
   }>;
 };
 
@@ -88,6 +110,11 @@ function formatAbsolute(value: string | undefined): string {
   } catch {
     return value;
   }
+}
+
+/** projectId truncado como identidad legible cuando el run no trae nombre resuelto. */
+function truncateProjectId(projectId: string): string {
+  return projectId.length > 8 ? `${projectId.slice(0, 8)}…` : projectId;
 }
 
 function formatDuration(ms: number): string {
@@ -285,6 +312,11 @@ export function ScheduleCard({ schedule, onToggle, onEdit, onDelete, onRun, busy
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
             <h3 className="truncate text-lg font-black text-white">{schedule.name}</h3>
+            {schedule.projectIds !== undefined && schedule.projectIds.length > 0 ? (
+              <ProjectPill
+                name={`${schedule.projectIds.length} proyecto${schedule.projectIds.length === 1 ? "" : "s"}`}
+              />
+            ) : null}
             {isRunning ? (
               <span className="inline-flex items-center gap-1.5 rounded-full border border-sky-300/40 bg-sky-300/15 px-2.5 py-1 text-[10px] font-bold text-sky-100">
                 <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-sky-300" />
@@ -432,21 +464,64 @@ export function ScheduleCard({ schedule, onToggle, onEdit, onDelete, onRun, busy
             Historial ({schedule.history.length})
           </summary>
           <div className="mt-2 max-h-56 space-y-1 overflow-auto rounded-xl border border-white/10 bg-slate-950/40 p-2">
-            {schedule.history.map((run, i) => (
-              <div key={i} className="flex flex-wrap items-center gap-2 rounded-lg px-2 py-1.5 font-mono text-[11px] hover:bg-white/[0.03]">
-                <ScheduleStatusBadge status={run.status} />
-                <TriggerBadge trigger={run.trigger} />
-                <span className="text-slate-500">{formatAbsolute(run.ranAt)}</span>
-                {run.durationMs !== undefined ? (
-                  <span className="text-slate-600">· {formatDuration(run.durationMs)}</span>
-                ) : null}
-                {run.errorMessage !== undefined ? (
-                  <span className="truncate text-red-300/80" title={run.errorMessage}>
-                    · {run.errorMessage}
-                  </span>
-                ) : null}
-              </div>
-            ))}
+            {schedule.history.map((run, i) =>
+              run.projects !== undefined && run.projects.length > 0 ? (
+                // Run multi-proyecto: cabecera del run + una fila por proyecto.
+                <div key={i} className="rounded-lg px-2 py-1.5 hover:bg-white/[0.03]">
+                  <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
+                    <ScheduleStatusBadge status={run.status} />
+                    <TriggerBadge trigger={run.trigger} />
+                    <span className="text-slate-500">{formatAbsolute(run.ranAt)}</span>
+                    {run.durationMs !== undefined ? (
+                      <span className="text-slate-600">· {formatDuration(run.durationMs)}</span>
+                    ) : null}
+                  </div>
+                  <ul className="mt-1.5 space-y-1 border-l border-white/10 pl-3">
+                    {run.projects.map((project, j) => {
+                      const failed = project.status === "failed";
+                      return (
+                        <li key={`${project.projectId}-${j}`} className="flex min-h-6 flex-wrap items-center gap-2 font-mono text-[11px]">
+                          <span
+                            aria-label={failed ? "Falló" : "Éxito"}
+                            className={`inline-flex size-4 shrink-0 items-center justify-center rounded-full text-[9px] font-black ${
+                              failed ? "bg-red-400/20 text-red-300" : "bg-emerald-300/20 text-emerald-200"
+                            }`}
+                          >
+                            {failed ? "✗" : "✓"}
+                          </span>
+                          <span className="min-w-0 truncate text-slate-300" title={project.name ?? project.projectId}>
+                            {project.name ?? truncateProjectId(project.projectId)}
+                          </span>
+                          {project.durationMs !== undefined ? (
+                            <span className="text-slate-600">· {formatDuration(project.durationMs)}</span>
+                          ) : null}
+                          {project.errorMessage !== undefined ? (
+                            <span className="min-w-0 truncate text-red-300/80" title={project.errorMessage}>
+                              · {project.errorMessage}
+                            </span>
+                          ) : null}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </div>
+              ) : (
+                // Run legacy (o sin detalle por proyecto): render de siempre, intacto.
+                <div key={i} className="flex flex-wrap items-center gap-2 rounded-lg px-2 py-1.5 font-mono text-[11px] hover:bg-white/[0.03]">
+                  <ScheduleStatusBadge status={run.status} />
+                  <TriggerBadge trigger={run.trigger} />
+                  <span className="text-slate-500">{formatAbsolute(run.ranAt)}</span>
+                  {run.durationMs !== undefined ? (
+                    <span className="text-slate-600">· {formatDuration(run.durationMs)}</span>
+                  ) : null}
+                  {run.errorMessage !== undefined ? (
+                    <span className="truncate text-red-300/80" title={run.errorMessage}>
+                      · {run.errorMessage}
+                    </span>
+                  ) : null}
+                </div>
+              ),
+            )}
           </div>
         </details>
       ) : null}
