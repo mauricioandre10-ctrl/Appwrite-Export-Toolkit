@@ -345,4 +345,128 @@ describe("restoreSchema", () => {
     expect(result.skipped).toBe(1);
     expect(services.databases.createBooleanAttribute).not.toHaveBeenCalled();
   });
+
+  // ---- Regresión del incidente notifications/payments: Appwrite serializa
+  // min/max de atributos integer como STRINGS (límites int64), el parse Zod
+  // estricto fallaba y el restore COMPLETO del schema se omitía en silencio.
+
+  it("accepts string min/max (int64 sentinels) and omits unsafe bounds", async () => {
+    const services = createMockServices();
+    const schemaData = {
+      databases: [
+        {
+          database: { $id: "db1", name: "Test DB" },
+          collections: [
+            {
+              collection: { $id: "coll1", name: "coll1" },
+              attributes: [
+                {
+                  key: "durationDays",
+                  type: "integer",
+                  required: false,
+                  min: "-9223372036854775808",
+                  max: "9223372036854775807",
+                },
+              ],
+              indexes: [],
+            },
+          ],
+        },
+      ],
+    };
+    mockedReadFile.mockResolvedValue(JSON.stringify(schemaData));
+
+    const result = await restoreSchema(services, mockBackupRoot, remapper);
+
+    expect(result.status).toBe("complete");
+    expect(result.errors).toHaveLength(0);
+    // Los límites int64 no son safe integers: se omiten (Appwrite aplica sus
+    // rangos por defecto, idénticos a los exportados).
+    expect(services.databases.createIntegerAttribute).toHaveBeenCalledWith({
+      databaseId: "db1",
+      collectionId: "coll1",
+      key: "durationDays",
+      required: false,
+      array: false,
+    });
+  });
+
+  it("converts safe numeric-string min/max to numbers", async () => {
+    const services = createMockServices();
+    const schemaData = {
+      databases: [
+        {
+          database: { $id: "db1", name: "Test DB" },
+          collections: [
+            {
+              collection: { $id: "coll1", name: "coll1" },
+              attributes: [{ key: "stock", type: "integer", required: false, min: "0", max: "100" }],
+              indexes: [],
+            },
+          ],
+        },
+      ],
+    };
+    mockedReadFile.mockResolvedValue(JSON.stringify(schemaData));
+
+    const result = await restoreSchema(services, mockBackupRoot, remapper);
+
+    expect(result.status).toBe("complete");
+    expect(services.databases.createIntegerAttribute).toHaveBeenCalledWith(
+      expect.objectContaining({ key: "stock", min: 0, max: 100 }),
+    );
+  });
+
+  it("converts string size to number for string attributes", async () => {
+    const services = createMockServices();
+    const schemaData = {
+      databases: [
+        {
+          database: { $id: "db1", name: "Test DB" },
+          collections: [
+            {
+              collection: { $id: "coll1", name: "coll1" },
+              attributes: [{ key: "name", type: "string", size: "100", required: true }],
+              indexes: [],
+            },
+          ],
+        },
+      ],
+    };
+    mockedReadFile.mockResolvedValue(JSON.stringify(schemaData));
+
+    const result = await restoreSchema(services, mockBackupRoot, remapper);
+
+    expect(result.status).toBe("complete");
+    expect(services.databases.createStringAttribute).toHaveBeenCalledWith(
+      expect.objectContaining({ key: "name", size: 100 }),
+    );
+  });
+
+  it("reports schema.json validation failures as visible errors (never a silent skip)", async () => {
+    const services = createMockServices();
+    // Índice sin `attributes` (requerido por el esquema): parse inválido.
+    const schemaData = {
+      databases: [
+        {
+          database: { $id: "db1", name: "Test DB" },
+          collections: [
+            {
+              collection: { $id: "coll1", name: "coll1" },
+              attributes: [{ key: "name", type: "string" }],
+              indexes: [{ key: "idx_name", type: "key" }],
+            },
+          ],
+        },
+      ],
+    };
+    mockedReadFile.mockResolvedValue(JSON.stringify(schemaData));
+
+    const result = await restoreSchema(services, mockBackupRoot, remapper);
+
+    expect(result.status).toBe("partial");
+    expect(result.created).toBe(0);
+    expect(result.errors.some((error) => error.includes("Schema restore omitted"))).toBe(true);
+    expect(services.databases.createStringAttribute).not.toHaveBeenCalled();
+  });
 });

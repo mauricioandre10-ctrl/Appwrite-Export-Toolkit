@@ -6,6 +6,23 @@ import { isDuplicateError, isNotFoundError } from "../errors";
 import type { IdRemapper } from "../id-remapper";
 import type { ImportModuleResult } from "./auth-importer";
 
+/**
+ * Appwrite serializa algunos campos numéricos como string en las respuestas de
+ * listAttributes (p.ej. `min`/`max` de atributos integer con los límites int64
+ * "-9223372036854775808"/"9223372036854775807"). Un backup real con esos
+ * valores hacía fallar el parse estricto y se omitía el restore COMPLETO del
+ * schema (causa raíz del incidente de notificaciones/payments: 0 atributos
+ * restaurados y 3908 documentos rechazados). Se aceptan ambos formatos.
+ */
+const numericOrString = z.union([z.number(), z.string()]);
+
+/** Convierte number|string a number finito; undefined si no es convertible. */
+function toFiniteNumber(value: number | string | undefined): number | undefined {
+  if (value === undefined) return undefined;
+  const parsed = typeof value === "number" ? value : Number(value);
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+
 /** Esquema Zod de un atributo exportado (el backup es entrada no confiable). */
 const attributeSchema = z.looseObject({
   $id: z.string().optional(),
@@ -15,10 +32,10 @@ const attributeSchema = z.looseObject({
   // En Zod 4, z.unknown() marca la clave como requerida; .optional() la hace ausente-safe.
   default: z.unknown().optional(),
   array: z.boolean().optional(),
-  size: z.number().optional(),
+  size: numericOrString.optional(),
   elements: z.array(z.string()).optional(),
-  min: z.number().optional(),
-  max: z.number().optional(),
+  min: numericOrString.optional(),
+  max: numericOrString.optional(),
   encrypt: z.boolean().optional(),
   relatedCollectionId: z.string().optional(),
   twoWay: z.boolean().optional(),
@@ -105,10 +122,17 @@ export async function restoreSchema(
       const json: unknown = JSON.parse(await readFile(schemaPath, "utf8")) as unknown;
       const parsed = schemaDataSchema.safeParse(json);
       if (!parsed.success) {
-        logger.warn(
-          { schemaPath, issueCount: parsed.error.issues.length },
-          "schema.json failed validation; skipping schema restore",
-        );
+        // Un schema.json ilegible NO puede ser un warning silencioso: sin schema,
+        // TODOS los documentos fallarán después con "Unknown attribute". Se
+        // reporta como error visible (UI + resultado del módulo) y status partial.
+        const firstIssues = parsed.error.issues
+          .slice(0, 5)
+          .map((issue) => `[${issue.path.join(".")}] ${issue.message}`)
+          .join("; ");
+        const message = `schema.json failed validation (${parsed.error.issues.length} issue(s)): ${firstIssues}`;
+        logger.error({ schemaPath, issueCount: parsed.error.issues.length }, "schema.json failed validation; schema restore SKIPPED — documents will fail");
+        result.errors.push(`Schema restore omitted: ${message}`);
+        result.status = "partial";
         return result;
       }
       schemaData = parsed.data;
@@ -149,17 +173,25 @@ export async function restoreSchema(
 
         logger.info({ collId, destCollId, attrs: nonRelationshipAttrs.length, rels: relationshipAttrs.length, indexes: coll.indexes.length }, "Restoring collection schema");
 
+        let collCreated = 0;
+        let collExisting = 0;
+        let collFailed = 0;
+
         for (const attr of nonRelationshipAttrs) {
           try {
             await createAttributeFromExport(services, destDbId, destCollId, attr);
             result.created += 1;
+            collCreated += 1;
           } catch (error) {
             if (isDuplicateError(error)) {
               result.skipped += 1;
+              collExisting += 1;
+              logger.info({ collId, key: attr.key }, "Attribute already exists in target; skipped");
             } else {
               const msg = error instanceof Error ? error.message : "Unknown error";
               result.errors.push(`Attribute ${collId}/${attr.key}: ${msg}`);
               result.status = "partial";
+              collFailed += 1;
               logger.error({ collId, key: attr.key, error: msg }, "Failed to create attribute");
             }
           }
@@ -169,17 +201,26 @@ export async function restoreSchema(
           try {
             await createAttributeFromExport(services, destDbId, destCollId, attr, remapper);
             result.created += 1;
+            collCreated += 1;
           } catch (error) {
             if (isDuplicateError(error)) {
               result.skipped += 1;
+              collExisting += 1;
+              logger.info({ collId, key: attr.key }, "Relationship already exists in target; skipped");
             } else {
               const msg = error instanceof Error ? error.message : "Unknown error";
               result.errors.push(`Relationship ${collId}/${attr.key}: ${msg}`);
               result.status = "partial";
+              collFailed += 1;
               logger.error({ collId, key: attr.key, error: msg }, "Failed to create relationship");
             }
           }
         }
+
+        logger.info(
+          { collId, destCollId, created: collCreated, existing: collExisting, failed: collFailed },
+          "Collection schema summary",
+        );
 
         if (nonRelationshipAttrs.length > 0) {
           await waitForAttributesAvailable(services, destDbId, destCollId, nonRelationshipAttrs.map((a) => a.key));
@@ -297,8 +338,8 @@ async function createAttributeFromExport(
 
     case "float":
     case "double": {
-      const minVal = attr.min !== undefined ? Number(attr.min) : undefined;
-      const maxVal = attr.max !== undefined ? Number(attr.max) : undefined;
+      const minVal = toFiniteNumber(attr.min);
+      const maxVal = toFiniteNumber(attr.max);
       await services.databases.createFloatAttribute({
         databaseId,
         collectionId,
@@ -313,8 +354,11 @@ async function createAttributeFromExport(
     }
 
     case "integer": {
-      const minVal = attr.min !== undefined ? Number(attr.min) : undefined;
-      const maxVal = attr.max !== undefined ? Number(attr.max) : undefined;
+      // Los límites int64 ("-9223372036854775808"/"9223372036854775807") no son
+      // safe integers ni aceptables como min/max explícitos: se omiten y Appwrite
+      // aplica sus rangos por defecto (idénticos a los exportados).
+      const minVal = toFiniteNumber(attr.min);
+      const maxVal = toFiniteNumber(attr.max);
       await services.databases.createIntegerAttribute({
         databaseId,
         collectionId,
@@ -333,7 +377,7 @@ async function createAttributeFromExport(
         databaseId,
         collectionId,
         key,
-        size: attr.size ?? 256,
+        size: toFiniteNumber(attr.size) ?? 256,
         required,
         ...(canSetDefault ? { xdefault: String(attr.default) } : {}),
         array,
