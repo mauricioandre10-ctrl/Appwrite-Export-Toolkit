@@ -25,6 +25,8 @@ const PHASE_LABELS: Record<string, PhaseInfo> = {
   checksums: { label: "Calculando checksums", emoji: "🔐" },
   loading: { label: "Cargando metadatos", emoji: "📥" },
   importing: { label: "Importando", emoji: "📥" },
+  "validating backup": { label: "Validando backup", emoji: "🔍" },
+  restoring: { label: "Restaurando", emoji: "🔄" },
   finalizing: { label: "Finalizando", emoji: "✨" },
 };
 
