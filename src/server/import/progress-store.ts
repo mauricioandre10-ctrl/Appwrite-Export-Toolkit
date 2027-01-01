@@ -333,6 +333,91 @@ export async function getJob(jobId: string): Promise<JobProgress | undefined> {
 }
 
 /**
+ * Busca un job ACTIVO (status "pending" o "running", sin `finishedAt`) del tipo
+ * indicado. Sirve para el guard de concurrencia de las rutas POST: sin él, un
+ * refresh de la página dejaba al usuario sin visualización del job en curso y
+ * podía lanzar un segundo job simultáneo del mismo tipo.
+ *
+ * Recorre el directorio de jobs (mismo patrón tolerante a archivos corruptos
+ * que cleanupOldJobs: los que no parsean se ignoran).
+ *
+ * @param type - Tipo de operación a buscar: "import" o "export".
+ * @returns El primer job activo encontrado, o undefined si no hay ninguno.
+ */
+export async function findActiveJob(type: "import" | "export"): Promise<JobProgress | undefined> {
+  const dir = await getJobsDir();
+  let files: string[];
+  try {
+    files = await fs.readdir(dir);
+  } catch {
+    return undefined;
+  }
+
+  for (const file of files) {
+    if (!file.endsWith(".json")) continue;
+    try {
+      const data = await fs.readFile(path.join(dir, file), "utf-8");
+      const parsed = jobProgressSchema.safeParse(JSON.parse(data));
+      if (!parsed.success) continue;
+      const job = parsed.data;
+      if (job.type !== type) continue;
+      if (job.finishedAt) continue;
+      if (job.status === "pending" || job.status === "running") {
+        return job;
+      }
+    } catch {
+      // Archivo ilegible: se ignora (mismo patrón que cleanupOldJobs).
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Barrido de arranque: marca como "failed" todo job pendiente/en ejecución sin
+ * `finishedAt`. Los jobs se ejecutan in-process (fire-and-forget), así que tras
+ * un reinicio del servidor ningún job "running" puede estar vivo realmente:
+ * quedarían como fantasma bloqueando el guard de concurrencia de por vida.
+ *
+ * Se invoca desde instrumentation.register() en cada cold start. Los jobs ya
+ * finalizados (con `finishedAt`) y los archivos corruptos se ignoran.
+ *
+ * @param reason - Mensaje de error que se graba en cada job barrido.
+ * @returns Los jobId barridos (para loguearlos en el arranque).
+ */
+export async function failJobsOnStartup(reason: string): Promise<string[]> {
+  const dir = await getJobsDir();
+  let files: string[];
+  try {
+    files = await fs.readdir(dir);
+  } catch {
+    return [];
+  }
+
+  const swept: string[] = [];
+  for (const file of files) {
+    if (!file.endsWith(".json")) continue;
+    try {
+      const filePath = path.join(dir, file);
+      const data = await fs.readFile(filePath, "utf-8");
+      const parsed = jobProgressSchema.safeParse(JSON.parse(data));
+      if (!parsed.success) continue;
+      const job = parsed.data;
+      if (job.finishedAt) continue;
+      if (job.status !== "running" && job.status !== "pending") continue;
+
+      job.status = "failed";
+      job.finishedAt = new Date().toISOString();
+      job.error = reason;
+      await writeJob(job);
+      swept.push(job.jobId);
+    } catch {
+      // Archivo ilegible: se ignora.
+    }
+  }
+  return swept;
+}
+
+/**
  * Elimina archivos de jobs cuya fecha de finalización (o inicio) sea anterior
  * al límite de edad especificado. Útil para limpiar jobs obsoletos del
  * directorio; se llama al final de ticks/runs para acotar el crecimiento

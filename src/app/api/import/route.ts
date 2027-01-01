@@ -4,7 +4,7 @@ import { z } from "zod";
 
 import { isValidSessionToken, sessionCookieName } from "@/server/auth/session";
 import { validateCsrfToken, getCsrfTokenFromRequest } from "@/server/auth/csrf";
-import { createJobId, createJob, updateJob } from "@/server/import/progress-store";
+import { createJobId, createJob, updateJob, findActiveJob } from "@/server/import/progress-store";
 import { startJobExecution } from "@/server/jobs/job-streamer";
 import { isSafeBackupId } from "@/server/backup/paths";
 import { isSessionRateLimited, recordSessionRequest } from "@/server/auth/rate-limit";
@@ -36,6 +36,8 @@ const importRequestSchema = z.object({
  * @error 400 - El campo `backupId` es obligatorio o `module`/`backupId` son inválidos.
  * @error 401 - No se proporcionó un token de sesión válido.
  * @error 403 - El token CSRF no es válido.
+ * @error 409 - Ya hay una importación de Appwrite en curso (se devuelve su `jobId`
+ *   para que el cliente pueda reconectarse al stream en vez de creer que se canceló).
  * @error 429 - La sesión excedió el rate limit de requests.
  */
 export async function POST(request: Request) {
@@ -87,6 +89,20 @@ export async function POST(request: Request) {
 
   if (!isSafeBackupId(backupId)) {
     return NextResponse.json({ error: "invalid backupId format" }, { status: 400 });
+  }
+
+  // Guard de concurrencia: un refresh de la página dejaba al usuario sin
+  // visualización del restore en curso y podía lanzar un segundo job
+  // simultáneo. El 409 incluye el jobId activo para que el cliente se
+  // reconecte al stream. Los imports SQL (sourceRef) son otro subsistema
+  // (pestaña SQL) y no bloquean ni son bloqueados por este guard.
+  const activeJob = await findActiveJob("import");
+  if (activeJob !== undefined && activeJob.sourceRef === undefined) {
+    logApiRejection("POST /api/import", 409);
+    return NextResponse.json(
+      { error: "Ya hay una importación en curso", jobId: activeJob.jobId },
+      { status: 409 },
+    );
   }
 
   const jobId = await createJobId("import");

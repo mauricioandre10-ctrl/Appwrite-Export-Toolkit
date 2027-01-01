@@ -255,6 +255,151 @@ describe("progress-store", () => {
     });
   });
 
+  describe("findActiveJob (guard de concurrencia)", () => {
+    function writeJobFile(jobId: string, job: Record<string, unknown>): void {
+      writeFileSync(path.join(jobsDir(), `${jobId}.json`), JSON.stringify(job), "utf-8");
+    }
+
+    const baseImport = {
+      type: "import",
+      percent: 30,
+      phase: "importing",
+      module: "all",
+      detail: "",
+      startedAt: "",
+      finishedAt: "",
+    };
+
+    beforeEach(async () => {
+      const store = await freshStore();
+      // Asegura que el directorio exista.
+      await store.createJobId("import");
+    });
+
+    it("returns undefined when there are no jobs", async () => {
+      const store = await freshStore();
+      expect(await store.findActiveJob("import")).toBeUndefined();
+      expect(await store.findActiveJob("export")).toBeUndefined();
+    });
+
+    it("finds a running import without finishedAt", async () => {
+      const store = await freshStore();
+      writeJobFile("import_running_x", { ...baseImport, jobId: "import_running_x", status: "running" });
+      const found = await store.findActiveJob("import");
+      expect(found?.jobId).toBe("import_running_x");
+      expect(found?.sourceRef).toBeUndefined();
+    });
+
+    it("finds pending jobs too (estado transitorio entre create y execute)", async () => {
+      const store = await freshStore();
+      writeJobFile("import_pending_x", { ...baseImport, jobId: "import_pending_x", status: "pending" });
+      expect((await store.findActiveJob("import"))?.jobId).toBe("import_pending_x");
+    });
+
+    it("ignores completed and failed jobs", async () => {
+      const store = await freshStore();
+      const finishedAt = new Date().toISOString();
+      writeJobFile("import_done_x", { ...baseImport, jobId: "import_done_x", status: "completed", finishedAt });
+      writeJobFile("import_failed_x", { ...baseImport, jobId: "import_failed_x", status: "failed", finishedAt });
+      expect(await store.findActiveJob("import")).toBeUndefined();
+    });
+
+    it("ignores jobs of the other type", async () => {
+      const store = await freshStore();
+      writeJobFile("export_running_x", {
+        ...baseImport,
+        type: "export",
+        jobId: "export_running_x",
+        status: "running",
+      });
+      expect(await store.findActiveJob("import")).toBeUndefined();
+      expect((await store.findActiveJob("export"))?.jobId).toBe("export_running_x");
+    });
+
+    it("ignores corrupt files and still finds the valid active job", async () => {
+      const store = await freshStore();
+      writeFileSync(path.join(jobsDir(), "import_broken_x.json"), "nope", "utf-8");
+      writeJobFile("import_running_x", { ...baseImport, jobId: "import_running_x", status: "running" });
+      expect((await store.findActiveJob("import"))?.jobId).toBe("import_running_x");
+    });
+
+    it("exposes sourceRef so the route can exclude SQL imports", async () => {
+      const store = await freshStore();
+      writeJobFile("import_sql_x", {
+        ...baseImport,
+        jobId: "import_sql_x",
+        status: "running",
+        sourceRef: "01",
+        policy: "skip",
+      });
+      const found = await store.findActiveJob("import");
+      expect(found?.jobId).toBe("import_sql_x");
+      expect(found?.sourceRef).toBe("01");
+    });
+  });
+
+  describe("failJobsOnStartup (barrido de arranque)", () => {
+    function writeJobFile(jobId: string, job: Record<string, unknown>): void {
+      writeFileSync(path.join(jobsDir(), `${jobId}.json`), JSON.stringify(job), "utf-8");
+    }
+
+    const baseImport = {
+      type: "import",
+      percent: 30,
+      phase: "importing",
+      module: "all",
+      detail: "",
+      startedAt: "",
+      finishedAt: "",
+    };
+
+    beforeEach(async () => {
+      const store = await freshStore();
+      await store.createJobId("import");
+    });
+
+    it("marks running/pending jobs without finishedAt as failed and returns their ids", async () => {
+      const store = await freshStore();
+      writeJobFile("import_running_x", { ...baseImport, jobId: "import_running_x", status: "running" });
+      writeJobFile("export_pending_x", {
+        ...baseImport,
+        type: "export",
+        jobId: "export_pending_x",
+        status: "pending",
+      });
+      const finishedAt = new Date().toISOString();
+      writeJobFile("import_done_x", { ...baseImport, jobId: "import_done_x", status: "completed", finishedAt });
+
+      const swept = await store.failJobsOnStartup("Servidor reiniciado");
+      expect(swept.sort()).toEqual(["export_pending_x", "import_running_x"]);
+
+      const running = await store.getJob("import_running_x");
+      expect(running?.status).toBe("failed");
+      expect(running?.error).toBe("Servidor reiniciado");
+      expect(running?.finishedAt).not.toBe("");
+
+      // Los jobs ya finalizados NO se tocan.
+      const done = await store.getJob("import_done_x");
+      expect(done?.status).toBe("completed");
+      expect(done?.error).toBeUndefined();
+    });
+
+    it("returns an empty array when there is nothing to sweep", async () => {
+      const store = await freshStore();
+      const swept = await store.failJobsOnStartup("Servidor reiniciado");
+      expect(swept).toEqual([]);
+    });
+
+    it("unblocks the concurrency guard after sweeping ghosts", async () => {
+      const store = await freshStore();
+      writeJobFile("import_ghost_x", { ...baseImport, jobId: "import_ghost_x", status: "running" });
+      expect((await store.findActiveJob("import"))?.jobId).toBe("import_ghost_x");
+
+      await store.failJobsOnStartup("Servidor reiniciado");
+      expect(await store.findActiveJob("import")).toBeUndefined();
+    });
+  });
+
   describe("withJobLock map hygiene (M1)", () => {
     it("cleans the lock map after sequential operations", async () => {
       const store = await freshStore();

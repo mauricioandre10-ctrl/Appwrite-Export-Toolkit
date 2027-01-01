@@ -29,11 +29,17 @@ const SHUTDOWN_DRAIN_MS = 30_000;
 
 let bootstrapped = false;
 let shutdownHandlersInstalled = false;
+let staleJobsSwept = false;
 
 export async function register(): Promise<void> {
   if (process.env.NEXT_RUNTIME !== "nodejs") {
     return;
   }
+
+  // Independiente del scheduler: los jobs "running" de un arranque anterior son
+  // fantasma (la ejecución es in-process) y bloquearían el guard de concurrencia
+  // de /api/import para siempre. Se barre ANTES del check de SCHEDULER_DISABLED.
+  await failStaleJobsOnStartup();
 
   if (process.env.SCHEDULER_DISABLED === "1") {
     return;
@@ -59,6 +65,35 @@ export async function register(): Promise<void> {
     logger.error(
       { err: err instanceof Error ? err.message : String(err) },
       "Failed to bootstrap schedules",
+    );
+  }
+}
+
+/**
+ * Barrido de jobs fantasma del arranque anterior (ver failJobsOnStartup en
+ * progress-store). Fail-soft: un fallo aquí NUNCA tumba el arranque del
+ * servidor; solo se loguea.
+ */
+async function failStaleJobsOnStartup(): Promise<void> {
+  // Una sola vez por proceso: en dev, un hot reload no debe barrer jobs que
+  // siguen ejecutándose en el mismo servidor (mismo patrón que `bootstrapped`).
+  if (staleJobsSwept) {
+    return;
+  }
+  staleJobsSwept = true;
+
+  try {
+    const { failJobsOnStartup } = await import("./server/import/progress-store");
+    const { logger } = await import("@/server/utils/logger");
+    const swept = await failJobsOnStartup("Servidor reiniciado: el job quedó abortado (sin ejecución en proceso)");
+    if (swept.length > 0) {
+      logger.warn({ count: swept.length, jobIds: swept }, "Stale jobs from previous run marked as failed");
+    }
+  } catch (err) {
+    const { logger } = await import("@/server/utils/logger");
+    logger.warn(
+      { err: err instanceof Error ? err.message : String(err) },
+      "Stale jobs sweep failed; concurrency guard may block until jobs are cleaned manually",
     );
   }
 }
