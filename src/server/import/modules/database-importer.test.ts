@@ -282,4 +282,74 @@ describe("importDatabases", () => {
     expect(result.errors.some((error) => error.includes("1 línea(s) NDJSON inválida(s)"))).toBe(true);
     expect(result.created).toBeGreaterThanOrEqual(2); // db + collection + doc válido
   });
+
+  // ---- Regresión del incidente notifications/payments (schema.json con
+  // min/max string + documentos con campos de sistema tipo $sequence) ----
+
+  function mockDestinationAttributes(keys: string[]): void {
+    const mocks = services as unknown as { databases: { listAttributes: ReturnType<typeof vi.fn> } };
+    mocks.databases.listAttributes = vi
+      .fn()
+      .mockResolvedValue({ attributes: keys.map((key) => ({ key })), total: keys.length });
+  }
+
+  async function writeSingleCollectionBackup(documentLine: string): Promise<void> {
+    await writeBackupFile(
+      backupRoot,
+      "databases/schema.json",
+      JSON.stringify({
+        databases: [
+          {
+            database: { $id: "test123", name: "TestDB" },
+            collections: [{ collection: { $id: "coll1", name: "coll1" }, attributes: [], indexes: [] }],
+          },
+        ],
+      }),
+    );
+    await writeBackupFile(backupRoot, "databases/db_test123/collection_coll1.ndjson", documentLine);
+  }
+
+  it("strips $ system fields ($sequence, $text) from documents before createDocument", async () => {
+    mockDestinationAttributes(["name"]);
+    await writeSingleCollectionBackup('{"$id":"doc1","name":"John","$sequence":5,"$text":"john"}\n');
+
+    const result = await importDatabases(services, backupRoot, remapper);
+
+    const mocks = services as unknown as { databases: { createDocument: ReturnType<typeof vi.fn> } };
+    expect(mocks.databases.createDocument).toHaveBeenCalledWith(
+      expect.objectContaining({ documentId: "doc1", data: { name: "John" } }),
+    );
+    // Los campos $ de sistema no cuentan como "filtrados": se descartan siempre.
+    expect(result.status).toBe("complete");
+    expect(result.errors).toHaveLength(0);
+  });
+
+  it("filters unknown fields against destination attributes and reports them (partial)", async () => {
+    mockDestinationAttributes(["name"]);
+    await writeSingleCollectionBackup('{"$id":"doc1","name":"John","ghost":"boo"}\n');
+
+    const result = await importDatabases(services, backupRoot, remapper);
+
+    const mocks = services as unknown as { databases: { createDocument: ReturnType<typeof vi.fn> } };
+    expect(mocks.databases.createDocument).toHaveBeenCalledWith(
+      expect.objectContaining({ documentId: "doc1", data: { name: "John" } }),
+    );
+    expect(result.status).toBe("partial");
+    expect(result.errors.some((error) => error.includes("1 campo(s) filtrados"))).toBe(true);
+  });
+
+  it("falls back to importing all fields when destination attributes cannot be listed", async () => {
+    const mocks = services as unknown as {
+      databases: { listAttributes: ReturnType<typeof vi.fn>; createDocument: ReturnType<typeof vi.fn> };
+    };
+    mocks.databases.listAttributes = vi.fn().mockRejectedValue(new Error("401 Unauthorized"));
+    await writeSingleCollectionBackup('{"$id":"doc1","name":"John","ghost":"boo"}\n');
+
+    const result = await importDatabases(services, backupRoot, remapper);
+
+    expect(mocks.databases.createDocument).toHaveBeenCalledWith(
+      expect.objectContaining({ documentId: "doc1", data: { name: "John", ghost: "boo" } }),
+    );
+    expect(result.status).toBe("complete");
+  });
 });

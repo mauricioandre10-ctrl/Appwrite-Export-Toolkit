@@ -6,6 +6,7 @@ import { isDuplicateError, isNotFoundError } from "../errors";
 import type { IdRemapper } from "../id-remapper";
 import { remapPermissionStrings } from "../id-remapper";
 import { streamNdjsonLines } from "../ndjson";
+import { listAll } from "../../utils/pagination";
 import type { ImportModuleResult } from "./auth-importer";
 import { restoreSchema } from "./schema-restorer";
 
@@ -314,6 +315,22 @@ export async function importDatabases(
       for (const collId of collIds) {
         const destCollId = remapper.getDestination("collection", collId) ?? collId;
 
+        // Red de seguridad: conocer los atributos reales del destino permite filtrar
+        // campos que Appwrite rechazaría con "Unknown attribute" (p.ej. si la Fase 2
+        // no pudo crear algún atributo). null = no se pudo listar → no se filtra.
+        let destAttributeKeys: Set<string> | null = null;
+        try {
+          const attrs = await listAll("attributes", (queries) =>
+            services.databases.listAttributes(destDbId, destCollId, queries),
+          );
+          destAttributeKeys = new Set(attrs.rows.map((attr) => attr.key));
+        } catch (error) {
+          logger.warn(
+            { destDbId, destCollId, error: error instanceof Error ? error.message : String(error) },
+            "Could not list destination attributes; document fields will not be filtered",
+          );
+        }
+
         let docsPath = path.join(dbDirPath, `collection_${collId}.ndjson`);
         let isOldFormat = false;
         try {
@@ -325,6 +342,7 @@ export async function importDatabases(
 
         let importedCount = 0;
         let invalidLines = 0;
+        let filteredOccurrences = 0;
 
         try {
           for await (const line of streamNdjsonLines(docsPath)) {
@@ -353,11 +371,19 @@ export async function importDatabases(
             // eslint-disable-next-line @typescript-eslint/no-unused-vars
             const { $id: _docId, $collectionId: _cid, $databaseId: _did, $createdAt: _ca, $updatedAt: _ua, $permissions, ...rawData } = doc;
 
+            // cleanData solo puede contener atributos usuario: todo campo con
+            // prefijo "$" es de sistema ($sequence, $text, etc.) y Appwrite lo
+            // rechaza al crear documentos; además se filtra contra los atributos
+            // reales del destino cuando están disponibles (ver preflight arriba).
             const cleanData: Record<string, unknown> = {};
             for (const [k, v] of Object.entries(rawData)) {
-              if (v !== null && v !== undefined) {
-                cleanData[k] = v;
+              if (v === null || v === undefined) continue;
+              if (k.startsWith("$")) continue;
+              if (destAttributeKeys !== null && !destAttributeKeys.has(k)) {
+                filteredOccurrences += 1;
+                continue;
               }
+              cleanData[k] = v;
             }
 
             try {
@@ -390,7 +416,16 @@ export async function importDatabases(
             result.status = "partial";
           }
 
-          logger.info({ dbId, collId, imported: importedCount, format: isOldFormat ? "old" : "new" }, "Collection import summary");
+          if (filteredOccurrences > 0) {
+            // Campos filtrados = datos que el destino no pudo aceptar: siempre
+            // visible como error del módulo (status partial), nunca silencioso.
+            const message = `Colección ${collId}: ${filteredOccurrences} campo(s) filtrados por no existir en el destino (schema incompleto).`;
+            result.errors.push(message);
+            result.status = "partial";
+            logger.warn({ dbId, collId, filteredOccurrences }, "Unknown fields filtered from documents");
+          }
+
+          logger.info({ dbId, collId, imported: importedCount, filtered: filteredOccurrences, format: isOldFormat ? "old" : "new" }, "Collection import summary");
         } catch (error) {
           if (isNotFoundError(error)) {
             logger.warn({ dbId, collId, docsPath }, "No documents file found");
